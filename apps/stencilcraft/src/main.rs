@@ -58,6 +58,7 @@ mod build_flavor;
 mod bulk;
 mod click_draw;
 mod colour_panels;
+mod contributors;
 mod control;
 mod control_access;
 mod design_file_compatibility;
@@ -342,6 +343,9 @@ pub enum PanelMode {
 impl Settings for UserPrefs {
     const APP_ID: &'static str = "stencilcraft";
     const SCHEMA_VERSION: u32 = 1;
+    // The names the Windows portable zip ships, so `Location::Auto` keeps settings beside the exe.
+    const PORTABLE_MARKERS: &'static [&'static str] = &[profile::PORTABLE_MARKER];
+    const PORTABLE_DIR: &'static str = profile::PORTABLE_DATA_DIR;
 }
 
 /// An arrow key pressed alone or with Shift: unit direction `(dx, dy)` in screen axes and whether
@@ -1834,6 +1838,8 @@ pub struct StencilApp {
     pub print_preview: Option<print_preview::PrintPreview>,
     /// File › Print was chosen; the next frame (which has the context) shows the preview.
     pub print_requested: bool,
+    /// Whether Help → About is showing project credits.
+    pub about_open: bool,
     /// Help-only file compatibility reference; never changes a device setting.
     pub design_file_reference: Option<design_file_compatibility::ReferenceVendor>,
     /// The panel shown last (Panel Mode › Multiple stacks the next one under it).
@@ -2215,6 +2221,7 @@ impl StencilApp {
             last_shown_panel: None,
             print_preview: None,
             print_requested: false,
+            about_open: false,
             design_file_reference: None,
             selection_name_draft: String::new(),
             mat_before_unload: None,
@@ -2745,18 +2752,9 @@ impl StencilApp {
         };
         match loaded {
             Ok((doc, native)) => {
-                if !self.tab_for_new_document() {
+                if !self.install_opened_document(doc, native.then_some(path)) {
                     return;
                 }
-                self.engine = stencilcraft_engine::Engine::new(doc);
-                self.saved_document = self.engine.doc.clone();
-                self.set_selection([]);
-                self.selected_image = None;
-                self.reset_geo_state();
-                self.open_path = native.then(|| path.to_string());
-                self.view_initialized = false;
-                self.last_board = None;
-                self.kerf_preview_cache = None;
                 self.record_recent_file(path.to_string());
                 self.status = if native {
                     format!("opened {path}")
@@ -2766,6 +2764,28 @@ impl StencilApp {
             }
             Err(error) => self.status = format!("open: {error}"),
         }
+    }
+
+    /// Install a decoded document in the editor. Only hosts that can overwrite the source
+    /// supply a path: a browser file picker, like an imported file, only gives us contents.
+    fn install_opened_document(
+        &mut self,
+        doc: stencilcraft_doc::Document,
+        writable_path: Option<&str>,
+    ) -> bool {
+        if !self.tab_for_new_document() {
+            return false;
+        }
+        self.engine = stencilcraft_engine::Engine::new(doc);
+        self.saved_document = self.engine.doc.clone();
+        self.set_selection([]);
+        self.selected_image = None;
+        self.reset_geo_state();
+        self.open_path = writable_path.map(str::to_owned);
+        self.view_initialized = false;
+        self.last_board = None;
+        self.kerf_preview_cache = None;
+        true
     }
 
     pub fn update_kerf_preview_cache(&mut self, doc: &stencilcraft_doc::Document) -> bool {
@@ -5165,9 +5185,8 @@ impl StencilApp {
                 self.design_file_reference =
                     Some(design_file_compatibility::ReferenceVendor::default());
             }
-            TopMenuAction::HelpManual
-            | TopMenuAction::HelpCheatsheet
-            | TopMenuAction::HelpAbout => {
+            TopMenuAction::HelpAbout => self.about_open = true,
+            TopMenuAction::HelpManual | TopMenuAction::HelpCheatsheet => {
                 self.status = "StencilCraft: clean-room Rust cut preparation".to_string();
             }
         }
@@ -8531,6 +8550,7 @@ impl eframe::App for StencilApp {
         content.app.operation_overlays(ui);
         content.app.new_document_dialog(ui);
         content.app.spelling_dialog(ui);
+        contributors::about(ui, &mut content.app.about_open);
         content.app.design_file_compatibility_dialog(ui);
         content.app.restore_defaults_dialog(ui);
         if std::mem::take(&mut content.app.print_requested) {
@@ -9515,6 +9535,35 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(app.recent_files.first(), Some(&recent_path));
+    }
+
+    #[test]
+    fn opening_document_contents_keeps_existing_edits_without_claiming_a_path() {
+        let mut app = StencilApp::new(None);
+        app.run_command(Command::ShapeAddRect {
+            x: 1.0,
+            y: 2.0,
+            width: 10.0,
+            height: 20.0,
+        });
+        let existing_tab = app.tabs.active;
+        let edited = app.engine.doc.clone();
+        assert!(app.is_modified());
+
+        let encoded = include_str!("../../../examples/starter.stencilcraft");
+        let contents = stencilcraft_doc::Document::load_json(encoded).unwrap();
+        assert!(app.install_opened_document(contents.clone(), None));
+
+        assert_ne!(app.tabs.active, existing_tab);
+        assert_eq!(app.engine.doc, contents);
+        assert!(!app.is_modified());
+        assert!(app.open_path.is_none());
+        assert!(app.recent_files.is_empty());
+
+        app.switch_tab(existing_tab);
+        assert_eq!(app.engine.doc, edited);
+        assert!(app.is_modified());
+        assert!(app.engine.can_undo());
     }
 
     #[test]
