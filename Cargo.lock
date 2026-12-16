@@ -1390,7 +1390,7 @@ source = "git+https://github.com/storytold/craft-libs?rev=351401b89f3a58c33535ab
 [[package]]
 name = "craft-gcode"
 version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=351401b89f3a58c33535abc50f73f15c8c8181d6#351401b89f3a58c33535abc50f73f15c8c8181d6"
+source = "git+https://github.com/storytold/craft-libs?rev=4d079960e2c4e0d0dc370b3f74fa4851515ffe24#4d079960e2c4e0d0dc370b3f74fa4851515ffe24"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -6368,6 +6368,7 @@ dependencies = [
  "craft-jsonrpc",
  "craft-raster-codecs",
  "craft-svg",
+ "kurbo",
  "serde_json",
  "stencilcraft-doc",
  "stencilcraft-dxf",
@@ -6386,6 +6387,10 @@ dependencies = [
  "stencilcraft-tiling",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "stencilcraft-dispatch"
+version = "0.1.0"
 
 [[package]]
 name = "stencilcraft-doc"
@@ -6441,6 +6446,7 @@ version = "0.1.0"
 dependencies = [
  "craft-gcode",
  "kurbo",
+ "stencilcraft-dispatch",
  "stencilcraft-doc",
  "stencilcraft-geom",
  "thiserror 2.0.21",
@@ -6978,9 +6984,9 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
  "bytes",
  "libc",
