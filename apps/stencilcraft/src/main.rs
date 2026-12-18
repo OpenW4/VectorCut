@@ -114,6 +114,13 @@ mod sizing_templates;
 mod text_tool;
 mod tool_rail;
 mod trace_panel;
+#[cfg(target_arch = "wasm32")]
+mod web;
+
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    web::start();
+}
 
 const APP_ICON_PNG: &[u8] = if cfg!(stencilcraft_nightly_v1) {
     include_bytes!("../../../assets/app-icon/stencilcraft-nightly.png")
@@ -1425,6 +1432,7 @@ fn export_status(base: &str, warnings: &[String]) -> String {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> Result<(), String> {
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     // Plain `--version` or `--help` are answered before logging, root validation, or any window.
@@ -1766,6 +1774,8 @@ pub enum CanvasViewCommand {
 }
 
 pub struct StencilApp {
+    #[cfg(target_arch = "wasm32")]
+    web_files: web::Files,
     /// The panel arrangement the dock shows and edits.
     pub workspace: Arc<Workspace<WorkspacePanel>>,
     /// The dock's panel specs; one value across frames, so the dock reads them once.
@@ -2043,6 +2053,7 @@ pub struct SendTab {
     pub devices: Vec<(String, String, String)>,
     pub device: String,
     pub connection_mode: MakeConnection,
+    pub manual_classic: bool,
     pub bluetooth_address: String,
     pub bluetooth_channel: u8,
     pub hardware_result: HardwareResult,
@@ -2092,6 +2103,7 @@ impl Default for SendTab {
             devices: Vec::new(),
             device: String::new(),
             connection_mode: MakeConnection::Usb,
+            manual_classic: false,
             bluetooth_address: String::new(),
             bluetooth_channel: 1,
             hardware_result: Default::default(),
@@ -2203,6 +2215,8 @@ impl StencilApp {
         let saved_document = engine.doc.clone();
         Self {
             workspace: default_workspace(),
+            #[cfg(target_arch = "wasm32")]
+            web_files: web::Files::default(),
             panel_specs: Tracked::new(WorkspaceSpecs::default()),
             engine,
             native_menu: None,
@@ -2474,6 +2488,16 @@ impl StencilApp {
     }
 
     pub fn with_egui(mut self, cc: &eframe::CreationContext) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(prefs) = cc
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "web_prefs"))
+        {
+            self.prefs = prefs;
+            if self.prefs.starter_mode {
+                self.workspace = starter_workspace();
+            }
+        }
         if let Some(port) = self.control_port {
             let ctx = cc.egui_ctx.clone();
             self.control_jobs = control::serve(port, move || ctx.request_repaint());
@@ -2642,6 +2666,7 @@ impl StencilApp {
             self.mat_before_unload = None;
             self.send.device.clear();
             self.send.bluetooth_address.clear();
+            self.send.manual_classic = false;
             self.send.firmware = None;
             self.send.summary = None;
             self.send.all_cutters = false;
@@ -2708,6 +2733,13 @@ impl StencilApp {
     /// Switch to Make and bring Properties forward: the Send controls live in that panel,
     /// which may sit behind another tab (Geometry is the default). Returns `false` when the
     /// panel could not be activated, so a caller that queued work for it can cancel.
+    #[cfg(target_arch = "wasm32")]
+    pub fn show_send(&mut self) -> bool {
+        self.web_unavailable();
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn show_send(&mut self) -> bool {
         use craft_behavior::dock::Action;
         self.send_mode = true;
@@ -2896,6 +2928,8 @@ impl StencilApp {
             return false;
         }
         self.engine = stencilcraft_engine::Engine::new(doc);
+        #[cfg(target_arch = "wasm32")]
+        self.invalidate_web_imports();
         self.saved_document = self.engine.doc.clone();
         self.set_selection([]);
         self.selected_image = None;
@@ -4630,6 +4664,8 @@ impl StencilApp {
                 return;
             }
         }
+        #[cfg(target_arch = "wasm32")]
+        self.invalidate_web_imports();
         self.saved_document = self.engine.doc.clone();
         if choice.starter == new_doc::Starter::PrintMarks {
             self.prefs.print_cut_marks = true;
@@ -4753,13 +4789,35 @@ impl StencilApp {
     }
 
     fn build_menu_bar(&self) -> Vec<menus::MenuItem<TopMenuAction>> {
-        menus::build(self)
+        #[cfg(not(target_arch = "wasm32"))]
+        return menus::build(self);
+        #[cfg(target_arch = "wasm32")]
+        menus::build_web(self)
     }
 
     pub fn handle_menu_action(&mut self, action: TopMenuAction) {
+        #[cfg(target_arch = "wasm32")]
+        if !web::action_available(action) {
+            self.web_unavailable();
+            return;
+        }
         match action {
+            #[cfg(target_arch = "wasm32")]
+            TopMenuAction::OpenDoc => self.web_pick(web::Read::Document),
+            #[cfg(target_arch = "wasm32")]
+            TopMenuAction::ImportSvg => self.web_pick(web::Read::Svg),
+            #[cfg(target_arch = "wasm32")]
+            TopMenuAction::SaveDoc | TopMenuAction::SaveAsDoc => self.web_download_document(false),
+            #[cfg(target_arch = "wasm32")]
+            TopMenuAction::ExportSvg => self.web_export_svg(),
+            #[cfg(target_arch = "wasm32")]
+            TopMenuAction::ExportPrintCutSvg
+            | TopMenuAction::ExportDxf
+            | TopMenuAction::ExportGcode
+            | TopMenuAction::ExportTiledSvg => self.web_unavailable(),
             TopMenuAction::NewDoc => self.open_new_document(0),
             TopMenuAction::NewFromTemplate => self.open_new_document(2),
+            #[cfg(not(target_arch = "wasm32"))]
             TopMenuAction::OpenDoc => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("StencilCraft", &[stencilcraft_doc::FORMAT_EXTENSION])
@@ -4776,6 +4834,7 @@ impl StencilApp {
                     self.open_document(&path);
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             TopMenuAction::SaveDoc => {
                 let pick = match &self.open_path {
                     Some(p) => Some(std::path::PathBuf::from(p)),
@@ -4792,6 +4851,7 @@ impl StencilApp {
                     self.save_to(path.to_string_lossy().into_owned());
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             TopMenuAction::SaveAsDoc => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("StencilCraft", &[stencilcraft_doc::FORMAT_EXTENSION])
@@ -4804,6 +4864,7 @@ impl StencilApp {
                 }
             }
             TopMenuAction::SaveCopyDoc => self.save_copy_dialog(),
+            #[cfg(not(target_arch = "wasm32"))]
             TopMenuAction::ImportSvg => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("SVG", &["svg", "svgz"])
@@ -4813,6 +4874,7 @@ impl StencilApp {
                 }
             }
             TopMenuAction::ImportImage => self.import_image_dialog(),
+            #[cfg(not(target_arch = "wasm32"))]
             TopMenuAction::ExportSvg => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("SVG", &["svg"])
@@ -4831,6 +4893,7 @@ impl StencilApp {
                     }
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             TopMenuAction::ExportPrintCutSvg => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("SVG", &["svg"])
@@ -4850,6 +4913,7 @@ impl StencilApp {
                     }
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             TopMenuAction::ExportDxf => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("DXF", &["dxf"])
@@ -4868,6 +4932,7 @@ impl StencilApp {
                     }
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             TopMenuAction::ExportGcode => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("G-code", &["gcode", "nc"])
@@ -4889,6 +4954,7 @@ impl StencilApp {
                     }
                 }
             }
+            #[cfg(not(target_arch = "wasm32"))]
             TopMenuAction::ExportTiledSvg => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     // Sheets carry registration marks: tiled jobs are assembled by hand.
@@ -5368,6 +5434,7 @@ impl StencilApp {
                         ui,
                         Title::new(title_text),
                         |ui, _| {
+                            #[cfg(not(target_arch = "wasm32"))]
                             if IconButton::new(IconId::new("home"))
                                 .label(i18n::t("Home"))
                                 .show(ui)
@@ -5445,6 +5512,7 @@ impl StencilApp {
         let mut preview_kerf = self.kerf_preview;
         let mut show_rulers = self.prefs.show_rulers;
         let mut show_grid = self.prefs.show_grid;
+        #[cfg(not(target_arch = "wasm32"))]
         let mut send_mode = self.send_mode;
         let mut new_kerf = None;
         let mut similar: Option<SimilarBy> = None;
@@ -5477,11 +5545,13 @@ impl StencilApp {
                             "objects"
                         };
                         let _ = Text::new(format!("{object_count} {noun}")).show(ui);
+                        #[cfg(not(target_arch = "wasm32"))]
                         let (mode_label, variant) = if send_mode {
                             ("← Design", Variant::SECONDARY)
                         } else {
                             ("Make →", Variant::PRIMARY)
                         };
+                        #[cfg(not(target_arch = "wasm32"))]
                         if Button::new(mode_label)
                             .id_salt("opt-send-mode")
                             .variant(variant)
@@ -5722,6 +5792,7 @@ impl StencilApp {
         self.kerf_preview = preview_kerf;
         self.prefs.show_rulers = show_rulers;
         self.prefs.show_grid = show_grid;
+        #[cfg(not(target_arch = "wasm32"))]
         if send_mode && !self.send_mode {
             self.show_send();
         } else {
@@ -6346,7 +6417,9 @@ impl StencilApp {
             mirror: self.send.mirror,
             bluetooth: (self.send.connection_mode != MakeConnection::Usb).then(|| {
                 stencilcraft_engine::hardware::BluetoothTarget {
-                    address: if self.send.connection_mode == MakeConnection::BluetoothLe {
+                    address: if self.send.connection_mode == MakeConnection::BluetoothLe
+                        || !self.send.manual_classic
+                    {
                         self.send.device.clone()
                     } else {
                         self.send.bluetooth_address.trim().to_owned()
@@ -6519,13 +6592,24 @@ impl StencilApp {
             .id_salt("cutter-connection")
             .show(ui);
             if previous != self.send.connection_mode {
+                self.send.manual_classic = false;
+                self.send.bluetooth_address.clear();
                 self.send.device.clear();
                 self.send.devices.clear();
                 self.send.summary = None;
             }
         }
-        if self.send.connection_mode == MakeConnection::BluetoothClassic {
-            let _ = Text::new("Pair the Classic Bluetooth device in system settings; enter its Classic address and RFCOMM channel.").show(ui);
+        let classic = self.send.connection_mode == MakeConnection::BluetoothClassic;
+        if classic {
+            let _ = Text::new(i18n::t(
+                "Pair the cutter in system settings, then find it by name.",
+            ))
+            .show(ui);
+            let _ = Checkbox::new(Bind::bound(&mut self.send.manual_classic))
+                .label(i18n::t("Enter address manually"))
+                .show(ui);
+        }
+        if classic && self.send.manual_classic {
             ui.horizontal(|ui| {
                 let _ = Text::new("Bluetooth address")
                     .role(TypeRole::Label)
@@ -6537,33 +6621,15 @@ impl StencilApp {
                 .id_salt("send-bt-address")
                 .show(ui);
             });
-            ui.horizontal(|ui| {
-                let _ = Text::new("RFCOMM channel").role(TypeRole::Label).show(ui);
-                panels::number_u8(
-                    ui,
-                    "send-bt-channel",
-                    "RFCOMM channel",
-                    &mut self.send.bluetooth_channel,
-                    1..=30,
-                );
-            });
         } else {
-            let (label, command) = if self.send.connection_mode == MakeConnection::BluetoothLe {
-                (
-                    // Linux lists the cutters paired in system settings; macOS and Windows listen
-                    // for the ones advertising nearby.
-                    if cfg!(target_os = "linux") {
-                        "Find paired Bluetooth cutters"
-                    } else {
-                        "Find Bluetooth cutters"
-                    },
-                    stencilcraft_engine::HardwareCommand::BluetoothDevices,
-                )
-            } else {
-                (
-                    "Find USB cutters",
-                    stencilcraft_engine::HardwareCommand::Devices,
-                )
+            let command = self.discovery_command();
+            let label = match self.send.connection_mode {
+                MakeConnection::BluetoothClassic => "Find paired Classic cutters",
+                MakeConnection::BluetoothLe if cfg!(target_os = "linux") => {
+                    "Find paired Bluetooth cutters"
+                }
+                MakeConnection::BluetoothLe => "Find Bluetooth cutters",
+                MakeConnection::Usb => "Find USB cutters",
             };
             if Button::new(i18n::t(label))
                 .id_salt("send-find")
@@ -6581,7 +6647,11 @@ impl StencilApp {
                 })
                 .collect();
             let _ = Select::new(
-                "Connected cutter",
+                if classic {
+                    "Paired cutter"
+                } else {
+                    "Connected cutter"
+                },
                 Bind::bound(&mut self.send.device),
                 &devices,
             )
@@ -6617,6 +6687,18 @@ impl StencilApp {
             }
         }
 
+        if classic {
+            ui.horizontal(|ui| {
+                let _ = Text::new("RFCOMM channel").role(TypeRole::Label).show(ui);
+                panels::number_u8(
+                    ui,
+                    "send-bt-channel",
+                    "RFCOMM channel",
+                    &mut self.send.bluetooth_channel,
+                    1..=30,
+                );
+            });
+        }
         self.send_assign_ui(ui);
         Divider::horizontal().show(ui);
         if let Some(firmware) = &self.send.firmware {
@@ -8615,8 +8697,16 @@ fn request_screenshot(ctx: &egui::Context, path: String, job: control::Job) {
 }
 
 impl eframe::App for StencilApp {
+    #[cfg(target_arch = "wasm32")]
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        #[cfg(not(target_arch = "wasm32"))]
         eframe::set_value(storage, "recent_files", &self.recent_files);
+        #[cfg(target_arch = "wasm32")]
+        eframe::set_value(storage, "web_prefs", &self.prefs);
     }
 
     fn on_exit(&mut self) {
@@ -8661,8 +8751,13 @@ impl eframe::App for StencilApp {
             menu.run(self, ui.ctx());
             self.native_menu = Some(menu);
         }
+        #[cfg(target_arch = "wasm32")]
+        self.web_shortcuts(ui.ctx());
         self.handle_keyboard_shortcuts(ui.ctx());
+        #[cfg(not(target_arch = "wasm32"))]
         self.autosave_tick();
+        #[cfg(target_arch = "wasm32")]
+        self.web_finish_pick();
         if std::mem::take(&mut self.quit_requested) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }

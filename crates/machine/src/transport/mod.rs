@@ -15,15 +15,39 @@ use std::time::Duration;
 
 use crate::MachineError;
 
+mod async_transport;
+pub use async_transport::AsyncTransport;
+
+#[cfg(all(feature = "webusb", target_arch = "wasm32"))]
+mod web_usb;
+#[cfg(all(feature = "webusb", target_arch = "wasm32"))]
+pub use web_usb::WebUsbTransport;
+
 #[cfg(all(feature = "bluetooth", target_os = "linux"))]
 mod ble;
 #[cfg(all(feature = "bluetooth", any(target_os = "macos", target_os = "windows")))]
 mod ble_central;
-#[cfg(all(
-    feature = "bluetooth",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
+#[cfg(any(
+    all(
+        feature = "bluetooth",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ),
+    all(feature = "web-bluetooth", target_arch = "wasm32"),
 ))]
 mod ble_gatt;
+#[cfg(any(test, all(feature = "web-bluetooth", target_arch = "wasm32")))]
+mod silhouette_ble_probe;
+#[cfg(all(feature = "web-bluetooth", target_arch = "wasm32"))]
+mod web_bluetooth;
+#[cfg(any(test, all(feature = "web-bluetooth", target_arch = "wasm32")))]
+mod web_serial;
+#[cfg(all(feature = "web-bluetooth", target_arch = "wasm32"))]
+pub use web_serial::{classic_models, probe_silhouette_classic};
+#[cfg(all(feature = "web-bluetooth", target_arch = "wasm32"))]
+pub use {
+    silhouette_ble_probe::SilhouetteBleProbe,
+    web_bluetooth::{probe_silhouette_ble, probe_silhouette_ble_by_service},
+};
 #[cfg(all(feature = "bluetooth", target_os = "linux"))]
 mod bluetooth;
 mod net;
@@ -36,7 +60,7 @@ mod serial;
 mod usb;
 
 #[cfg(all(feature = "bluetooth", target_os = "linux"))]
-pub use ble::{BleTransport, list_ble_devices};
+pub use ble::{BleTransport, list_ble_devices, list_classic_devices};
 #[cfg(all(feature = "bluetooth", any(target_os = "macos", target_os = "windows")))]
 pub use ble_central::{BleTransport, list_ble_devices};
 #[cfg(all(feature = "bluetooth", target_os = "linux"))]

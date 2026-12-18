@@ -240,6 +240,12 @@ pub fn make_export_counts(doc: &stencilcraft_doc::Document) -> (usize, usize) {
 }
 
 impl StencilApp {
+    #[cfg(target_arch = "wasm32")]
+    fn export_make_vector(&mut self, _extension: &str) {
+        self.web_unavailable();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn export_make_vector(&mut self, extension: &str) {
         let label = extension.to_ascii_uppercase();
         if let Some(path) = rfd::FileDialog::new()
@@ -563,6 +569,42 @@ mod tests {
         next.open_new_document(0);
         assert_eq!(next.send.model, selected);
         assert_eq!(next.new_doc.choice.model, selected);
+    }
+
+    #[cfg(all(feature = "bluetooth", target_os = "linux"))]
+    #[test]
+    fn make_identifies_even_a_single_classic_device_and_clears_it_on_switch() {
+        use egui::accesskit::Role;
+        let mut app = StencilApp::new(None);
+        app.select_machine("cameo-4");
+        app.send.connection_mode = MakeConnection::BluetoothClassic;
+        app.send
+            .devices
+            .push(("unit-a".into(), "cameo-4".into(), "CAMEO 4".into()));
+        let mut h = Harness::builder()
+            .with_size([720.0, 1400.0])
+            .with_context_setup(|ctx| crate::framework::install_headless(ctx).expect("runtime"))
+            .build_ui_state(|ui, app: &mut StencilApp| app.send_tab(ui), app);
+        h.run();
+        h.get_by_label("Paired cutter").click();
+        h.run();
+        h.get_by_role_and_label(Role::ListBoxOption, "CAMEO 4 (unit-a)")
+            .click();
+        h.run();
+        assert!(h.state().cutter_chosen());
+        h.get_by_role_and_label(Role::CheckBox, "Enter address manually")
+            .click();
+        h.run();
+        assert!(!h.state().cutter_chosen());
+        assert!(h.query_by_label("Paired cutter").is_none());
+        h.get_by_label("Connection").click();
+        h.run();
+        h.get_by_role_and_label(Role::ListBoxOption, "Bluetooth LE")
+            .click();
+        h.run();
+        assert!(!h.state().cutter_chosen());
+        assert!(h.state().send.devices.is_empty());
+        assert!(!h.state().send.manual_classic);
     }
 
     #[test]

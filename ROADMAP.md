@@ -18,7 +18,7 @@ edits shapes, previews kerf, saves/opens `.stencilcraft`.
 | Agent surface | working | CLI `run`/MCP tools and legacy JSON-lines control; desktop `--control` drives the visible document; shared bounded JSON-RPC and MCP session envelopes |
 | Machine control | preliminary | 32-model catalog (Silhouette/Graphtec, Graphtec CE, generic GP-GL/HP-GL/DMPL), limit-checked encoders, `nusb` USB, Bluetooth LE on Linux (BlueZ) and macOS (CoreBluetooth) and Linux Bluetooth Classic; Cameo 4 BLE firmware/status and blade-up movement verified on Linux, Cameo 5 BLE queries and a completed Test Cut verified on macOS, cut scale and origin wrong (#211) (docs/machine.md) |
 | Craft-libs & parity | integrated | `craft-ui`, `craft-theme`, `craft-window`, `craft-settings`, `craft-atomic` integrated across desktop app; design aligns with VectorCraft and laser/vinyl prep suites |
-| Platforms | preliminary | desktop native OK; wasm planned |
+| Platforms | preliminary | desktop native OK; WASM editor preview with browser file import and download |
 
 ## Milestones
 
@@ -98,6 +98,17 @@ Completed items should be marked here only when behavior is usable end-to-end.
   is not implemented.
 
 ## Progress log
+
+- 2026-12-16 — Linux Make lists paired Bluetooth Classic cutters by name and
+  keeps manual address entry available. Verified discovery on a Cameo 4.
+
+- 2026-12-16 — M5: [browser cutter check](docs/machine-architecture.md#check-a-cutter-in-the-browser)
+  for USB interface access and Bluetooth LE firmware and readiness. Hardware validation is pending.
+- 2026-12-16 — M5: the browser cutter check reads firmware and readiness over
+  Bluetooth Classic through Web Serial. Verified on a Linux Cameo 4 with intermittent reconnects.
+- 2026-12-16 — M5: Web Bluetooth accepts names with a unit suffix and can filter
+  by cutter service. Chromium found a Cameo 4 on Linux but could not open its GATT service.
+- 2026-12-16 — M5: opt-in WebUSB claims an exact cutter profile and releases late claims after cancellation. Physical USB validation is pending.
 
 - 2026-12-09 — `--control` answers a new `ui.find` method: it names one control of the
   real window by accessible name, role and ancestor, and returns its rect in window points,
