@@ -47,6 +47,7 @@ pub struct Tiling {
     pub overlap: f64,
     pub prefix: String,
     pub marks: bool,
+    pub scope: stencilcraft_tiling::TileScope,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -122,7 +123,10 @@ pub fn run_pipeline(
                     .map_err(|e| PipelineError::User(e.to_string()))?,
             )
         }
-        None => None,
+        None => stencilcraft_kerf::apply_for_export(doc, kerf_options)
+            .map_err(|e| PipelineError::User(e.to_string()))?
+            .into_owned()
+            .into(),
     };
     let working = compensated.as_ref().unwrap_or(doc);
 
@@ -136,7 +140,7 @@ pub fn run_pipeline(
             let text = rendered.gcode_text.as_deref().ok_or_else(|| {
                 PipelineError::User("--preview applies to a single .gcode export".to_string())
             })?;
-            let parsed = stencilcraft_gcode::preview::parse(text)
+            let parsed = stencilcraft_gcode::preview::parse_with_warnings(text, &rendered.warnings)
                 .map_err(|e| PipelineError::User(format!("--preview: {e}")))?;
             lines.extend(
                 parsed
@@ -158,6 +162,7 @@ pub fn run_pipeline(
         sheet_h: tiling.sheet_h,
         overlap_mm: tiling.overlap,
         marks: tiling.marks,
+        scope: tiling.scope,
     };
     let pieces = stencilcraft_tiling::tile_document_with(working, &options)
         .map_err(|e| PipelineError::User(e.to_string()))?;
@@ -184,7 +189,13 @@ pub fn run_pipeline(
     ));
     Ok(PipelineOutput {
         lines: reports,
-        warnings: Vec::new(),
+        warnings: if tiling.scope == stencilcraft_tiling::TileScope::Page {
+            stencilcraft_tiling::past_board_warning(working)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        },
     })
 }
 
@@ -323,6 +334,7 @@ mod tests {
             overlap: 10.0,
             prefix: dir.join("t").to_string_lossy().into_owned(),
             marks: false,
+            scope: stencilcraft_tiling::TileScope::Page,
         };
         let reports = run_pipeline(
             &tk::big_diagonal(),
@@ -458,6 +470,7 @@ mod tests {
             overlap: 0.0,
             prefix: "/tmp/sc-preview-tile".to_string(),
             marks: false,
+            scope: stencilcraft_tiling::TileScope::Page,
         };
         let err = run_pipeline(
             &doc,

@@ -53,7 +53,13 @@ the cut profile: `feed` (mm/min), `power` and `engrave_power` (0–1000), `passe
 tool error naming the knob. A per-operation power, speed or passes value overrides these
 export defaults when set (zero power or speed, and passes equal to 1, mean not set; an
 operation set to passes 1 cannot override an explicit `passes` of 3). Operations whose tool
-has no G-code driver are skipped with a warning; the result lists them in `warnings`. For example, `command_execute` accepts
+has no G-code driver are skipped with a warning; the result lists them in `warnings`. An
+Engrave emits a Fill sweep by default; `settings.strategy` may store `"fill"` or
+`"raster"` with its matching `settings.fill`/`settings.raster` block, and every operation
+takes shapes and images alike. A Raster burns its images as pictures and rasterizes its
+shape members first; one with nothing to burn warns and emits no strokes. A
+preview feed move carrying `S0` is an overscan run, not a cut path. For example,
+`command_execute` accepts
 `{"command":"shape.add-rect","params":{"x":0,"y":0,"width":5,"height":5}}`;
 see `crates/engine/src/lib.rs` for the complete serde-tagged command set. Undo and redo
 accept `{"command":"edit.undo"}` and `{"command":"edit.redo"}`.
@@ -83,6 +89,12 @@ repeat its first node). Segment `s` runs from node `s` to the next.
 | `path.set-node-type` / `path_set_node_type` | `{id, nodes, kind}` | `corner` retracts handles; `smooth` makes collinear handles. |
 | `path.set-segment` / `path_set_segment` | `{id, contour, segment, kind}` | `line` or `curve` (handles placed on the line, so the shape is unchanged until edited). |
 | `path.simplify` / `path_simplify` | `{ids, tolerance_mm}` | Refits with fewer nodes within `tolerance_mm` (0 < t ≤ 1000) of the original. |
+| `path.reverse` | `{ids}` | Reverses the direction (winding / traversal order) of every contour in the shapes. |
+| `path.add-anchor-points` | `{ids}` | Inserts a midpoint anchor on every segment of every contour in the shapes. |
+| `path.average-and-join` | `{a, a_contour?, b, b_contour?, a_end?, b_end?}` | Moves the chosen/nearest ends of two open contours (or both ends of one open contour) to their midpoint and fuses them into one node. |
+| `path.clean-up` | `{ids?}` | Removes stray move-only points and empty contours from the document (or from `ids` when non-empty). |
+| `path.split-into-grid` | `{ids, rows, columns, row_gutter_mm?, col_gutter_mm?}` | Replaces each target shape's bounding box with a `rows × columns` grid of rectangle cut shapes (`ShapesAdded`). |
+| `shapes.create-trim-marks` | `{ids?, length_mm?, offset_mm?}` | Adds 8 corner crop/trim marks around the union bounds of `ids` (or all visible shapes when empty) (`ShapeAdded`). |
 | `path.outline-stroke` / `path_outline_stroke` | `{ids, width_mm, join?, cap?, miter_limit?}` | Replaces each path with the filled outline of its stroke. `join`: `miter` (default), `round`, `bevel`; `cap`: `butt` (default), `round`, `square`; miter limit 1–100 (default 4). |
 | `shapes.to-path` / `shapes_to_path` | `{ids}` | Live rectangle/ellipse/polygon/star primitives become plain paths. |
 | `shapes.make-compound` / `shapes_make_compound` | `{ids}` | One compound path in the bottom-most shape's id and style. |
@@ -148,6 +160,9 @@ command and a `--command` for `stencilcraft-cli run`; editing commands are one u
 | --- | --- | --- |
 | `text.add` / `text_add` | `{text, font, size, x, y, alignment?, letter_spacing?, line_spacing?, kerning?, vertical?, weld?, flow?, letters?, style?}` | `ShapeAdded`. A live text shape on the top layer of `style` (default `cut`; `engrave` for the single-line font). |
 | `text.edit` / `text_edit` | `{id, …any text.add field but style}` | `ShapesEdited`. Lays the text out again; moves, turns, scales and mirrors made to the shape since are kept. |
+| `text.change-case` | `{ids, case}` | `ShapesEdited`. Converts letter case (`upper`, `lower`, `title`, `sentence`) of one or more live text shapes in place. |
+| `text.replace-all` | `{find, replace, options?, ids?}` | `ShapesEdited`. Replaces every match of `find` with `replace` across unlocked live text shapes (or the given `ids`) in one undo step. |
+| `text.smart-punctuation` | `{ids?, quotes?, dashes?, ellipsis?}` | `ShapesEdited`. Converts straight quotes, `--`/`---` dashes and `...` ellipses into typographic punctuation across live text shapes in one undo step. |
 | `text.to-outlines` / `text_to_outlines` | `{ids}` | `ShapesEdited`. The outlines stay as plain paths; the text is no longer editable. |
 | `text.ungroup` / `text_ungroup` | `{id, to}` | `ShapesAdded` with every id (the first keeps `id`). `to: lines` makes one text object per line (straight text only); `letters` one per letter, each live text in its exact place (nudges, curve and path placement become its transform). |
 | `text.fonts` / `text_fonts` | `{query?}` | `{"Fonts": {families: [{family, styles, single_line}]}}`: the built-in single-line family first, then installed fonts and loaded font files whose name contains `query`. A query: not recorded. |
@@ -298,8 +313,8 @@ produces a response with `id: null`. No request may abort the session on a bad p
 | `export.svg` | `{path, artwork?}` | `{path}`. Set `artwork: true` for a page-sized artwork SVG with visual stroke widths and unassigned paths; hidden shapes, hidden contours and guide-only shapes are left out. The default exports production geometry. |
 | `export.dxf` | `{path}` | `{path}` |
 | `export.gcode` | `{path, feed?, power?, engrave_power?, passes?, ramp?, mode?}` | `{path, warnings: [..]}` |
-| `tile.run` | `{path, sheet_w, sheet_h, overlap, marks?}` | `{tiles: n}` |
-| `tile.preview` | `{path, sheet_w, sheet_h, overlap, columns?, scale?, marks?}` | `{path, tiles: n}` |
+| `tile.run` | `{path, sheet_w, sheet_h, overlap, marks?, bounds?}` | `{tiles: n, warnings: [..]}` (`bounds`: `"page"` default or `"artwork"` to tile visible output geometry past the page edge) |
+| `tile.preview` | `{path, sheet_w, sheet_h, overlap, columns?, scale?, marks?, bounds?}` | `{path, tiles: n, warnings: [..]}` |
 | `machines.list` | `{}` | array of machines: `{id, name, vendor, protocol, stock_surface, preparation_mat_group, make_export, make_connections, support, usb, firmware, cut_width_mm, cut_length_mm, media_width_mm, mats, tool_holders, tools, max_force_gf, force{min,max,unit}, speed{min,max,unit}, roll_feed, bluetooth, regmarks, quad_regmarks, overcut, multi_pass, notes}` (`null` = undocumented or unset) |
 | `machine.capabilities` | `{model}` | that machine's full capabilities row |
 | `machine.dry_run` | `{model, media?, force?, speed?, tool?, holder?, depth?, passes?, overcut?, mat?, media_size?: [w, l], pen?, track_enhancing?, bbox?, regmarks?: {width, length, x, y, search?, quad?}, order?: "none"\|"speed"\|"roller", interior_first?, closed_overcut?, mirror?, weld?, layers?: [{layer, skip?, holder?, passes?, force?, speed?}], path?}` | `{model, protocol, commands, bytes, bbox_mm, registration_wait, order, interior_first, closed_overcut_mm, mirror, weld, operations: [{layer, holder, passes, force, speed, paths}], truncated, transcript: [..], path}` |
@@ -308,6 +323,7 @@ produces a response with `id: null`. No request may abort the session on a bad p
 | `import.file` | `{path, fit_to_page?, join?, join_tolerance?, dpi?}` | `{shapes: [id], images: [id]}` |
 | `image.trace` | `{id, options?, style?}` | `{ShapesAdded: {ids}}` |
 | `image.remove-background` | `{id, tolerance}` | `{ImageChanged: {id}}` |
+| `objects.remove` | `{shape_ids?, image_ids?}` | `{ObjectsRemoved: {shape_ids, image_ids}}`; one undo step for the whole set |
 | `command.execute` | `{command: <command name>, params: <command parameters>}` | engine result |
 | `shapes.replicate-side` | `{ids, side, gap_mm}` | `{ShapesAdded: {ids}}` |
 | `shapes.replicate-array` | `{ids, axis, count, gap_mm}` | `{ShapesAdded: {ids}}` |
@@ -437,8 +453,8 @@ the recent-files list, as File › Open and Save do.
 
 ## Cutting machines
 
-`machines_list` returns every registry row (`crates/machine/machines.toml`, see
-`docs/machine-architecture.md`), including Cricut slots marked `unsupported`;
+`machines_list` returns every row from the shared
+[`craft-machine` registry](machine-architecture.md#parts), including Cricut slots marked `unsupported`;
 `machine_capabilities` returns one. Force/speed are in the machine's own units
 (`force.unit` / `speed.unit`). `machine_dry_run` encodes the
 current document for one model and returns the transcript (first 5000 commands; `truncated`
@@ -489,7 +505,8 @@ document coordinates (y down) and holes negative. `image_remove_background` floo
 from the border through colours within `tolerance` % of the border's dominant colour and
 makes them transparent. The underlying engine commands are `image.place`, `image.remove`,
 `image.fit-board {id}` (centre and fit the entire image on the main board using its pixel aspect ratio),
-`image.set-bounds {id, x, y, width, height}`, `image.trace` and `image.remove-background`,
+`image.set-bounds {id, x, y, width, height, rotation_deg?}`, `image.trace` and
+`image.remove-background`,
 all reachable through `command_execute` too.
 
 `export_pdf` writes one vector page the size of the board (cut red, engrave blue; placed
@@ -499,6 +516,10 @@ JPEG at `dpi` (render capped at 64 million pixels).
 
 ### Explicit hardware engine commands
 
+On the desktop control socket, send each hardware command as a standalone request. Hardware commands inside a JSON-RPC batch return an error. Other batch entries keep their usual behavior.
+
+The editor must accept a job before the frame timeout. A request that times out before acceptance cannot start later. An accepted job uses the document as it appeared at acceptance and runs on the connection thread. Wait for its final reply, which can take longer than the frame timeout. The editor checks for cancellation before dispatch and again before submitting the job to the driver. Once submitted, cancellation can stop the wait but cannot guarantee that the cutter will stop moving. If the client disconnects, check the cutter before retrying. Linux paired-device inventory needs no editor frame.
+
 `hardware.devices` enumerates connected cutter-vendor USB descriptors.
 `hardware.cut` takes `model` (catalog id), `location` (from discovery), `mat`,
 `force`, `speed`, optional AutoBlade `depth` (0–10), `tool`, `draw`, `holder`, `passes`, `mirror`, optional `bluetooth` ({`address`, `channel`, `ble`}, BLE on Linux and macOS, or experimental Classic RFCOMM on Linux), and `send` (defaults false). Matless jobs are bounded by the document board size. False validates visible document
@@ -507,4 +528,6 @@ history. USB requires the engine `usb` feature (enabled by the desktop).
 
 With a Bluetooth-enabled Linux desktop running `--control`, use the MCP bridge to that desktop. The standalone CLI lacks the Bluetooth backend. On the desktop, `hardware.bluetooth_classic_devices` lists recognized paired cutters with a serial port service. Each entry in `bluetooth_devices` contains `location`, `model` and `name`. Use the location as the Classic address. Discovery does not open a port or determine the RFCOMM channel.
 
-A BLE send on macOS returns after the cutter stops reporting busy, with `finished` true, or false if the cutter did not confirm that (it reported no media, the link failed, or 30 seconds passed after its last busy answer without a steady ready one). `hardware.bluetooth_devices` lists recognized BLE cutters without sending a job: the paired ones on Linux, the ones advertising nearby on macOS (a scan of about five seconds).
+On macOS and the Windows preview, a BLE send returns `finished: true` only after seeing a busy or paused cutter followed by three consecutive ready replies. A very short job can finish between polls and remain unconfirmed. If the link fails, media unloads, the wait is cancelled or the status stays unsettled for 30 seconds since the last activity, the reply includes `finished: false` and a reason in `completion_error`. Windows also limits the wait to 15 minutes. The bytes have already been sent. Check the cutter before retrying. Cancelling the wait does not guarantee that the cutter has stopped.
+
+`hardware.bluetooth_devices` lists recognized BLE cutters without sending a job: the paired ones on Linux, the ones advertising nearby on macOS (a scan of about five seconds).

@@ -6,10 +6,12 @@ pub mod native;
 
 use std::cell::Cell;
 
+use crate::framework::{CMD_ALT, CMD_SHIFT, SHIFT_ALT};
+use craft_keymap::{Chord, Key, Mods};
 use craft_ui::contract::{Props as _, Show as _, TooltipSpec};
 use craft_ui::display::Divider;
 use craft_ui::menu::{Menu, MenuBar, MenuTitle};
-use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
+use eframe::egui;
 use stencilcraft_doc::CutStyle;
 use stencilcraft_engine::document::{ArrangeOrder, PasteMode};
 use stencilcraft_engine::{
@@ -19,27 +21,48 @@ use stencilcraft_engine::{
 use crate::panels::{EditAction as E, ScreenSide};
 use crate::{StencilApp, TopMenuAction as A, WorkspacePanel as P};
 
+/// Every real menu item with a keyboard shortcut, formatted for `platform`, in menu order.
+pub fn collect_shortcuts(
+    app: &StencilApp,
+    platform: craft_keymap::Platform,
+) -> Vec<(String, String)> {
+    fn walk_entries(
+        prefix: &str,
+        entries: &[MenuEntry<A>],
+        platform: craft_keymap::Platform,
+        out: &mut Vec<(String, String)>,
+    ) {
+        for entry in entries {
+            let MenuEntry::Item(item) = entry else {
+                continue;
+            };
+            let name = item.shown_label();
+            let path = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix} › {name}")
+            };
+            if let Some(children) = item.children() {
+                walk_entries(&path, children, platform, out);
+            } else if item.command != Some(A::NotYet)
+                && let Some(chord) = item.shortcut
+            {
+                out.push((path, chord.display(platform)));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for top in build(app) {
+        let title = top.shown_label();
+        if let Some(children) = top.children() {
+            walk_entries(&title, children, platform, &mut out);
+        }
+    }
+    out
+}
+
 /// The tooltip of an item whose command does not exist yet.
 pub const NOT_YET: &str = "Not yet implemented";
-
-const CMD: Modifiers = Modifiers::COMMAND;
-const NONE: Modifiers = Modifiers::NONE;
-
-fn cmd_shift() -> Modifiers {
-    Modifiers::COMMAND | Modifiers::SHIFT
-}
-
-fn cmd_alt() -> Modifiers {
-    Modifiers::COMMAND | Modifiers::ALT
-}
-
-fn shift_alt() -> Modifiers {
-    Modifiers::SHIFT | Modifiers::ALT
-}
-
-fn kbd(modifiers: Modifiers, key: Key) -> KeyboardShortcut {
-    KeyboardShortcut::new(modifiers, key)
-}
 
 /// The mark an item shows in the menu's mark column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,7 +80,7 @@ pub struct MenuItem<T> {
     children: Option<Vec<MenuEntry<T>>>,
     enabled: bool,
     tooltip: Option<String>,
-    shortcut: Option<KeyboardShortcut>,
+    shortcut: Option<Chord>,
     mark: Option<Mark>,
 }
 
@@ -135,7 +158,7 @@ impl<T> MenuItem<T> {
     }
 
     #[must_use]
-    pub fn shortcut(mut self, shortcut: KeyboardShortcut) -> Self {
+    pub fn shortcut(mut self, shortcut: Chord) -> Self {
         self.shortcut = Some(shortcut);
         self
     }
@@ -222,7 +245,7 @@ fn show_rows<T: Copy>(ui: &mut egui::Ui, entries: &[MenuEntry<T>]) -> Option<T> 
         }
         let mut row = craft_ui::menu::MenuItem::new(item.shown_label()).enabled(item.enabled);
         if let Some(shortcut) = &item.shortcut {
-            row = row.shortcut(ui.ctx().format_shortcut(shortcut));
+            row = row.shortcut(shortcut.display(craft_keymap::egui::platform(ui.ctx())));
         }
         match item.mark {
             Some(Mark::Check(on)) => row = row.check(on),
@@ -264,9 +287,9 @@ fn edit(label: &str, action: E, enabled: bool) -> MenuEntry<A> {
 }
 
 /// An editing action with its shortcut.
-fn edit_key(label: &str, action: E, enabled: bool, modifiers: Modifiers, key: Key) -> MenuEntry<A> {
+fn edit_key(label: &str, action: E, enabled: bool, modifiers: Mods, key: Key) -> MenuEntry<A> {
     item(label, A::Edit(action))
-        .shortcut(kbd(modifiers, key))
+        .shortcut(Chord::new(modifiers, key))
         .enabled(enabled)
         .into()
 }
@@ -311,16 +334,22 @@ fn file(app: &StencilApp) -> Vec<MenuEntry<A>> {
             .collect()
     };
     vec![
-        item("New…", A::NewDoc).shortcut(kbd(CMD, Key::N)).into(),
-        item("New from Template…", A::NewFromTemplate)
-            .shortcut(kbd(cmd_shift(), Key::N))
+        item("New…", A::NewDoc)
+            .shortcut(Chord::new(Mods::CMD, Key::N))
             .into(),
-        item("Open…", A::OpenDoc).shortcut(kbd(CMD, Key::O)).into(),
+        item("New from Template…", A::NewFromTemplate)
+            .shortcut(Chord::new(CMD_SHIFT, Key::N))
+            .into(),
+        item("Open…", A::OpenDoc)
+            .shortcut(Chord::new(Mods::CMD, Key::O))
+            .into(),
         sub("Open Recent Files", recent),
-        todo("Show in Folder"),
+        when("Show in Folder", A::ShowInFolder, app.open_path.is_some()),
         SEP,
-        item("Close", A::CloseDoc).shortcut(kbd(CMD, Key::W)).into(),
-        todo("Close All"),
+        item("Close", A::CloseDoc)
+            .shortcut(Chord::new(Mods::CMD, Key::W))
+            .into(),
+        item("Close All", A::CloseAllDocs).into(),
         item(
             if cfg!(target_arch = "wasm32") {
                 "Download Document…"
@@ -329,20 +358,24 @@ fn file(app: &StencilApp) -> Vec<MenuEntry<A>> {
             },
             A::SaveDoc,
         )
-        .shortcut(kbd(CMD, Key::S))
+        .shortcut(Chord::new(Mods::CMD, Key::S))
         .into(),
         item("Save As…", A::SaveAsDoc)
-            .shortcut(kbd(cmd_shift(), Key::S))
+            .shortcut(Chord::new(CMD_SHIFT, Key::S))
             .into(),
         item("Save a Copy…", A::SaveCopyDoc).into(),
         todo("Save as Template…"),
         item("Save as PDF…", A::Export(crate::file_menu::ExportKind::Pdf)).into(),
-        todo("Revert"),
+        when(
+            "Revert",
+            A::RevertDoc,
+            app.open_path.is_some() && app.is_modified(),
+        ),
         SEP,
         item("Merge…", A::ImportSvg)
-            .shortcut(kbd(cmd_shift(), Key::O))
+            .shortcut(Chord::new(CMD_SHIFT, Key::O))
             .into(),
-        todo("Place…"),
+        item("Place…", A::ImportImage).into(),
         sub(
             "Import",
             vec![
@@ -383,20 +416,32 @@ fn file(app: &StencilApp) -> Vec<MenuEntry<A>> {
                 )
                 .into(),
                 item("Print & Cut SVG…", A::ExportPrintCutSvg).into(),
-                item("DXF (R14 ASCII)…", A::ExportDxf).into(),
+                item("DXF (R2000 ASCII)…", A::ExportDxf).into(),
                 item("G-code (Grbl)…", A::ExportGcode).into(),
                 item("Tiled SVG Sheets…", A::ExportTiledSvg).into(),
             ],
         ),
         item("Save Selection As…", A::SaveSelectionAs)
-            .enabled(!app.selected_shapes.is_empty())
+            .enabled(
+                !app.selected_shapes.is_empty()
+                    || app.selected_image.is_some()
+                    || !app.selected_images.is_empty(),
+            )
             .into(),
-        todo("Export Selection…"),
+        item("Export Selection…", A::ExportSelection)
+            .enabled(
+                !app.selected_shapes.is_empty()
+                    || app.selected_image.is_some()
+                    || !app.selected_images.is_empty(),
+            )
+            .into(),
         SEP,
         item("Document Setup…", A::ShowPanel(P::PageSetup)).into(),
-        todo("File Info…"),
+        item("File Info…", A::FileInfo).into(),
         SEP,
-        item("Print…", A::Print).shortcut(kbd(CMD, Key::P)).into(),
+        item("Print…", A::Print)
+            .shortcut(Chord::new(Mods::CMD, Key::P))
+            .into(),
         item("Print Page Setup…", A::ShowPanel(P::PageSetup)).into(),
         SEP,
         item("Open Recovered…", A::ShowPanel(P::Library))
@@ -405,10 +450,12 @@ fn file(app: &StencilApp) -> Vec<MenuEntry<A>> {
         item("Library…", A::ShowPanel(P::Library)).into(),
         item("Scan…", A::ShowPanel(P::PixScan)).into(),
         item("Send to Machine…", A::ShowSend)
-            .shortcut(kbd(CMD, Key::L))
+            .shortcut(Chord::new(Mods::CMD, Key::L))
             .into(),
         SEP,
-        item("Quit", A::Quit).shortcut(kbd(CMD, Key::Q)).into(),
+        item("Quit", A::Quit)
+            .shortcut(Chord::new(Mods::CMD, Key::Q))
+            .into(),
     ]
 }
 
@@ -416,70 +463,72 @@ fn edit_menu(app: &StencilApp) -> Vec<MenuEntry<A>> {
     let any = !app.selected_shapes.is_empty();
     vec![
         item("Undo", A::Undo)
-            .shortcut(kbd(CMD, Key::Z))
-            .enabled(app.engine.can_undo())
+            .shortcut(Chord::new(Mods::CMD, Key::Z))
+            .enabled(app.can_undo_action())
             .into(),
         item("Redo", A::Redo)
-            .shortcut(kbd(cmd_shift(), Key::Z))
+            .shortcut(Chord::new(CMD_SHIFT, Key::Z))
             .enabled(app.engine.can_redo())
             .into(),
         SEP,
         item("Cut", A::Cut)
-            .shortcut(kbd(CMD, Key::X))
-            .enabled(any)
+            .shortcut(Chord::new(Mods::CMD, Key::X))
+            .enabled(any || app.selected_image.is_some() || !app.selected_images.is_empty())
             .into(),
         item("Copy", A::Copy)
-            .shortcut(kbd(CMD, Key::C))
-            .enabled(any)
+            .shortcut(Chord::new(Mods::CMD, Key::C))
+            .enabled(any || app.selected_image.is_some() || !app.selected_images.is_empty())
             .into(),
         item("Paste", A::Paste(PasteMode::Offset))
-            .shortcut(kbd(CMD, Key::V))
+            .shortcut(Chord::new(Mods::CMD, Key::V))
             .into(),
         item("Paste in Front", A::Paste(PasteMode::InFront))
-            .shortcut(kbd(CMD, Key::F))
+            .shortcut(Chord::new(Mods::CMD, Key::F))
             .into(),
         item("Paste in Back", A::Paste(PasteMode::InBack))
-            .shortcut(kbd(CMD, Key::B))
+            .shortcut(Chord::new(Mods::CMD, Key::B))
             .into(),
         item("Paste in Place", A::Paste(PasteMode::InPlace))
-            .shortcut(kbd(cmd_shift(), Key::V))
+            .shortcut(Chord::new(CMD_SHIFT, Key::V))
             .into(),
         todo("Paste without Formatting"),
         item("Clear", A::Delete)
-            .shortcut(kbd(NONE, Key::Delete))
+            .shortcut(Chord::new(Mods::NONE, Key::Delete))
             .enabled(any)
             .into(),
         SEP,
-        todo("Find and Replace…"),
-        todo("Find Next"),
+        item("Find and Replace…", A::FindAndReplace).into(),
+        item("Find Next", A::FindNext)
+            .enabled(!app.find_replace.last_query.is_empty())
+            .into(),
         sub(
             "Spelling",
             vec![
                 item("Check Spelling…", A::CheckSpelling)
-                    .shortcut(kbd(NONE, Key::F7))
+                    .shortcut(Chord::new(Mods::NONE, Key::F7))
                     .into(),
                 todo("Auto Spell Check"),
             ],
         ),
-        todo("Edit Custom Dictionary…"),
+        item("Edit Custom Dictionary…", A::EditCustomDictionary).into(),
         SEP,
         item("Duplicate", A::Duplicate)
-            .shortcut(kbd(CMD, Key::D))
+            .shortcut(Chord::new(Mods::CMD, Key::D))
             .enabled(any)
             .into(),
         item("Select All", A::SelectAll)
-            .shortcut(kbd(CMD, Key::A))
+            .shortcut(Chord::new(Mods::CMD, Key::A))
             .into(),
         item("Deselect All", A::Deselect)
-            .shortcut(kbd(cmd_shift(), Key::A))
+            .shortcut(Chord::new(CMD_SHIFT, Key::A))
             .enabled(any)
             .into(),
         item("Select by Color…", A::ShowPanel(P::SelectByColor)).into(),
         SEP,
         item("History…", A::ShowPanel(P::History)).into(),
-        todo("Keyboard Shortcuts…"),
+        item("Keyboard Shortcuts…", A::KeyboardShortcuts).into(),
         item("Preferences…", A::ShowPanel(P::Preferences))
-            .shortcut(kbd(CMD, Key::K))
+            .shortcut(Chord::new(Mods::CMD, Key::K))
             .into(),
     ]
 }
@@ -495,7 +544,7 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
             "Transform",
             vec![
                 item("Transform Again", A::TransformAgain)
-                    .shortcut(kbd(cmd_shift(), Key::D))
+                    .shortcut(Chord::new(CMD_SHIFT, Key::D))
                     .enabled(any)
                     .into(),
                 SEP,
@@ -537,19 +586,19 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
             "Arrange",
             vec![
                 item("Bring to Front", A::Arrange(ArrangeOrder::Front))
-                    .shortcut(kbd(cmd_shift(), Key::CloseBracket))
+                    .shortcut(Chord::new(CMD_SHIFT, Key::CloseBracket))
                     .enabled(any)
                     .into(),
                 item("Bring Forward", A::Arrange(ArrangeOrder::Forward))
-                    .shortcut(kbd(CMD, Key::CloseBracket))
+                    .shortcut(Chord::new(Mods::CMD, Key::CloseBracket))
                     .enabled(any)
                     .into(),
                 item("Send Backward", A::Arrange(ArrangeOrder::Backward))
-                    .shortcut(kbd(CMD, Key::OpenBracket))
+                    .shortcut(Chord::new(Mods::CMD, Key::OpenBracket))
                     .enabled(any)
                     .into(),
                 item("Send to Back", A::Arrange(ArrangeOrder::Back))
-                    .shortcut(kbd(cmd_shift(), Key::OpenBracket))
+                    .shortcut(Chord::new(CMD_SHIFT, Key::OpenBracket))
                     .enabled(any)
                     .into(),
                 SEP,
@@ -657,32 +706,40 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
         ),
         SEP,
         item("Group", A::Group)
-            .shortcut(kbd(CMD, Key::G))
+            .shortcut(Chord::new(Mods::CMD, Key::G))
             .enabled(many)
             .into(),
         item("Ungroup", A::Ungroup)
-            .shortcut(kbd(cmd_shift(), Key::G))
+            .shortcut(Chord::new(CMD_SHIFT, Key::G))
             .enabled(any)
             .into(),
         sub(
             "Lock",
             vec![
-                edit_key("Selection", E::Lock, any, CMD, Key::Num2),
-                todo("All Artwork Above"),
-                todo("Other Layers"),
+                edit_key("Selection", E::Lock, any, Mods::CMD, Key::Num2),
+                edit("All Artwork Above", E::LockAbove, any),
+                edit(
+                    "Other Layers",
+                    E::LockOtherLayers,
+                    any && app.engine.doc.layers.len() > 1,
+                ),
             ],
         ),
-        edit_key("Unlock All", E::UnlockAll, true, cmd_alt(), Key::Num2),
+        edit_key("Unlock All", E::UnlockAll, true, CMD_ALT, Key::Num2),
         sub(
             "Hide",
             vec![
-                edit_key("Selection", E::Hide, any, CMD, Key::Num3),
-                todo("All Artwork Above"),
-                todo("Other Layers"),
-                todo("Unselected Artwork"),
+                edit_key("Selection", E::Hide, any, Mods::CMD, Key::Num3),
+                edit("All Artwork Above", E::HideAbove, any),
+                edit(
+                    "Other Layers",
+                    E::HideOtherLayers,
+                    any && app.engine.doc.layers.len() > 1,
+                ),
+                edit("Unselected Artwork", E::HideUnselected, any),
             ],
         ),
-        edit_key("Show All", E::ShowAll, true, cmd_alt(), Key::Num3),
+        edit_key("Show All", E::ShowAll, true, CMD_ALT, Key::Num3),
         SEP,
         edit("Expand…", E::ToPath, any),
         todo("Expand Appearance"),
@@ -691,31 +748,31 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
             .into(),
         todo("Crop Image"),
         todo("Rasterize…"),
-        todo("Create Trim Marks"),
+        when("Create Trim Marks", A::CreateTrimMarks, any),
         SEP,
         sub(
             "Path",
             vec![
-                edit_key("Join", E::Join, any, cmd_shift(), Key::J),
+                edit_key("Join", E::Join, any, CMD_SHIFT, Key::J),
                 edit_key(
                     "Average…",
                     E::Average(NodeAxis::Both),
                     nodes,
-                    cmd_alt(),
+                    CMD_ALT,
                     Key::J,
                 ),
-                todo("Average & Join…"),
+                edit("Average & Join", E::AverageAndJoin, any),
                 SEP,
                 edit("Outline Stroke", E::OutlineStroke, any),
                 edit("Offset Path…", E::Offset { internal: false }, true),
-                todo("Reverse Path Direction"),
+                edit("Reverse Path Direction", E::ReversePath, any),
                 SEP,
-                edit_key("Simplify…", E::Simplify, any, CMD, Key::J),
+                edit_key("Simplify…", E::Simplify, any, Mods::CMD, Key::J),
                 eff("Smooth…", crate::effects::EffectMenu::Smooth),
-                todo("Add Anchor Points"),
+                edit("Add Anchor Points", E::AddAnchorPoints, any),
                 edit("Delete Points", E::DeleteNodes, nodes),
-                todo("Split Into Grid…"),
-                todo("Clean Up…"),
+                when("Split Into Grid…", A::OpenSplitIntoGrid, any),
+                edit("Clean Up", E::CleanUp, true),
                 SEP,
                 edit("Break at Point", E::Break, nodes),
                 edit("Close Path", E::Close, any),
@@ -782,11 +839,11 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
             "Clipping Mask",
             vec![
                 item("Make", A::ClipMake)
-                    .shortcut(kbd(CMD, Key::Num7))
+                    .shortcut(Chord::new(Mods::CMD, Key::Num7))
                     .enabled(app.selected_shapes.len() >= 2)
                     .into(),
                 item("Release", A::ClipRelease)
-                    .shortcut(kbd(cmd_alt(), Key::Num7))
+                    .shortcut(Chord::new(CMD_ALT, Key::Num7))
                     .enabled(any)
                     .into(),
                 todo("Edit Contents"),
@@ -796,8 +853,8 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
         sub(
             "Compound Path",
             vec![
-                edit_key("Make", E::MakeCompound, many, CMD, Key::E),
-                edit_key("Release", E::ReleaseCompound, any, cmd_shift(), Key::E),
+                edit_key("Make", E::MakeCompound, many, Mods::CMD, Key::E),
+                edit_key("Release", E::ReleaseCompound, any, CMD_SHIFT, Key::E),
             ],
         ),
         SEP,
@@ -809,86 +866,86 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
                     "Duplicate Left",
                     E::Duplicate(ScreenSide::Left),
                     any,
-                    CMD,
-                    Key::ArrowLeft,
+                    Mods::CMD,
+                    Key::Left,
                 ),
                 edit_key(
                     "Duplicate Right",
                     E::Duplicate(ScreenSide::Right),
                     any,
-                    CMD,
-                    Key::ArrowRight,
+                    Mods::CMD,
+                    Key::Right,
                 ),
                 edit_key(
                     "Duplicate Above",
                     E::Duplicate(ScreenSide::Above),
                     any,
-                    CMD,
-                    Key::ArrowUp,
+                    Mods::CMD,
+                    Key::Up,
                 ),
                 edit_key(
                     "Duplicate Below",
                     E::Duplicate(ScreenSide::Below),
                     any,
-                    CMD,
-                    Key::ArrowDown,
+                    Mods::CMD,
+                    Key::Down,
                 ),
                 SEP,
                 edit_key(
                     "Mirror Left",
                     E::Mirror(ScreenSide::Left),
                     any,
-                    shift_alt(),
-                    Key::ArrowLeft,
+                    SHIFT_ALT,
+                    Key::Left,
                 ),
                 edit_key(
                     "Mirror Right",
                     E::Mirror(ScreenSide::Right),
                     any,
-                    shift_alt(),
-                    Key::ArrowRight,
+                    SHIFT_ALT,
+                    Key::Right,
                 ),
                 edit_key(
                     "Mirror Above",
                     E::Mirror(ScreenSide::Above),
                     any,
-                    shift_alt(),
-                    Key::ArrowUp,
+                    SHIFT_ALT,
+                    Key::Up,
                 ),
                 edit_key(
                     "Mirror Below",
                     E::Mirror(ScreenSide::Below),
                     any,
-                    shift_alt(),
-                    Key::ArrowDown,
+                    SHIFT_ALT,
+                    Key::Down,
                 ),
                 SEP,
                 edit_key(
                     "Rotate One Copy",
                     E::RotatePreset(1),
                     any,
-                    cmd_shift(),
+                    CMD_SHIFT,
                     Key::F1,
                 ),
                 edit_key(
                     "Rotate Two Copies",
                     E::RotatePreset(2),
                     any,
-                    cmd_shift(),
+                    CMD_SHIFT,
                     Key::F2,
                 ),
                 edit_key(
                     "Rotate Three Copies",
                     E::RotatePreset(3),
                     any,
-                    cmd_shift(),
+                    CMD_SHIFT,
                     Key::F3,
                 ),
                 edit_key(
                     "Rotate Five Copies",
                     E::RotatePreset(5),
                     any,
-                    cmd_shift(),
+                    CMD_SHIFT,
                     Key::F5,
                 ),
                 SEP,
@@ -896,31 +953,31 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
                     "Row of Three",
                     E::ArrayOf(DistributionAxis::Horizontal, 3),
                     any,
-                    cmd_shift(),
-                    Key::ArrowRight,
+                    CMD_SHIFT,
+                    Key::Right,
                 ),
                 edit_key(
                     "Row of Four",
                     E::ArrayOf(DistributionAxis::Horizontal, 4),
                     any,
-                    cmd_alt(),
-                    Key::ArrowRight,
+                    CMD_ALT,
+                    Key::Right,
                 ),
                 edit_key(
                     "Column of Three",
                     E::ArrayOf(DistributionAxis::Vertical, 3),
                     any,
-                    cmd_shift(),
-                    Key::ArrowDown,
+                    CMD_SHIFT,
+                    Key::Down,
                 ),
                 edit_key(
                     "Column of Four",
                     E::ArrayOf(DistributionAxis::Vertical, 4),
                     any,
-                    cmd_alt(),
-                    Key::ArrowDown,
+                    CMD_ALT,
+                    Key::Down,
                 ),
-                edit_key("Fill Page", E::FillPage, any, cmd_shift(), Key::F),
+                edit_key("Fill Page", E::FillPage, any, CMD_SHIFT, Key::F),
                 SEP,
                 eff(
                     "Advanced Replicate…",
@@ -935,7 +992,7 @@ fn object(app: &StencilApp) -> Vec<MenuEntry<A>> {
             "Modify",
             vec![
                 item("Weld", A::Pathfinder(BooleanOperation::Union))
-                    .shortcut(kbd(cmd_shift(), Key::W))
+                    .shortcut(Chord::new(CMD_SHIFT, Key::W))
                     .enabled(many)
                     .into(),
                 pathfinder("Subtract", BooleanOperation::Difference),
@@ -1014,18 +1071,35 @@ fn type_menu(app: &StencilApp) -> Vec<MenuEntry<A>> {
             .text_session
             .as_ref()
             .is_some_and(|session| session.id.is_some());
+    let ((is_bold, is_italic), (can_bold, can_italic)) = app.text_bold_italic_menu_state();
+    let recent_fonts = if app.prefs.recent_fonts.is_empty() {
+        vec![when("No Recent Fonts", A::NotYet, false)]
+    } else {
+        app.prefs
+            .recent_fonts
+            .iter()
+            .enumerate()
+            .map(|(i, family)| item(family, A::UseRecentFont(i)).literal().into())
+            .collect()
+    };
     vec![
         sub(
             "Font",
             vec![item("System Fonts…", A::ShowPanel(P::TextStyle)).into()],
         ),
-        todo("Recent Fonts"),
+        sub("Recent Fonts", recent_fonts),
         sub(
             "Size",
             vec![item("Custom…", A::ShowPanel(P::TextStyle)).into()],
         ),
-        todo("Bold"),
-        todo("Italic"),
+        item("Bold", A::ToggleTextBold)
+            .enabled(can_bold)
+            .check(is_bold)
+            .into(),
+        item("Italic", A::ToggleTextItalic)
+            .enabled(can_italic)
+            .check(is_italic)
+            .into(),
         SEP,
         item("Glyphs", A::ShowPanel(P::Glyphs)).into(),
         sub(
@@ -1063,13 +1137,33 @@ fn type_menu(app: &StencilApp) -> Vec<MenuEntry<A>> {
         sub(
             "Change Case",
             vec![
-                todo("UPPERCASE"),
-                todo("lowercase"),
-                todo("Title Case"),
-                todo("Sentence case"),
+                when(
+                    "UPPERCASE",
+                    A::TextChangeCase(stencilcraft_engine::text::TextCase::Upper),
+                    text,
+                ),
+                when(
+                    "lowercase",
+                    A::TextChangeCase(stencilcraft_engine::text::TextCase::Lower),
+                    text,
+                ),
+                when(
+                    "Title Case",
+                    A::TextChangeCase(stencilcraft_engine::text::TextCase::Title),
+                    text,
+                ),
+                when(
+                    "Sentence case",
+                    A::TextChangeCase(stencilcraft_engine::text::TextCase::Sentence),
+                    text,
+                ),
             ],
         ),
-        todo("Smart Punctuation…"),
+        when(
+            "Smart Punctuation…",
+            A::OpenSmartPunctuation,
+            app.engine.doc.shapes().any(|s| s.text.is_some()),
+        ),
         SEP,
         when("Create Outlines", A::TextToOutlines, text),
         when("Ungroup to Letters", A::TextUngroupLetters, text),
@@ -1077,17 +1171,17 @@ fn type_menu(app: &StencilApp) -> Vec<MenuEntry<A>> {
         todo("Show Hidden Characters"),
         SEP,
         item("Character", A::ShowPanel(P::TextStyle))
-            .shortcut(kbd(CMD, Key::T))
+            .shortcut(Chord::new(Mods::CMD, Key::T))
             .into(),
         item("Paragraph", A::ShowPanel(P::TextStyle))
-            .shortcut(kbd(cmd_alt(), Key::T))
+            .shortcut(Chord::new(CMD_ALT, Key::T))
             .into(),
         item("Place Lettering…", A::PlaceText)
-            .shortcut(kbd(NONE, Key::T))
+            .shortcut(Chord::new(Mods::NONE, Key::T))
             .into(),
         item("Edit Selected Text…", A::EditText).into(),
         item("Spelling…", A::CheckSpelling)
-            .shortcut(kbd(NONE, Key::F7))
+            .shortcut(Chord::new(Mods::NONE, Key::F7))
             .into(),
     ]
 }
@@ -1097,12 +1191,14 @@ fn select(app: &StencilApp) -> Vec<MenuEntry<A>> {
     let any = !app.selected_shapes.is_empty();
     let text = app.selected_text_ids().next().is_some();
     vec![
-        item("All", A::SelectAll).shortcut(kbd(CMD, Key::A)).into(),
+        item("All", A::SelectAll)
+            .shortcut(Chord::new(Mods::CMD, Key::A))
+            .into(),
         item("Deselect", A::Deselect)
-            .shortcut(kbd(cmd_shift(), Key::A))
+            .shortcut(Chord::new(CMD_SHIFT, Key::A))
             .enabled(any)
             .into(),
-        todo("Reselect"),
+        when("Reselect", A::Reselect, app.can_reselect()),
         SEP,
         item("Inverse", A::SelectInverse).into(),
         SEP,
@@ -1121,11 +1217,15 @@ fn select(app: &StencilApp) -> Vec<MenuEntry<A>> {
             "Same",
             vec![
                 todo("Appearance"),
-                todo("Fill & Stroke"),
+                when(
+                    "Fill & Stroke",
+                    A::SelectMatching(S::SameFillAndStroke),
+                    any,
+                ),
                 edit("Fill Color", E::SelectSameFill, any),
                 todo("Opacity"),
                 edit("Stroke Color", E::SelectSameStroke, any),
-                todo("Stroke Weight"),
+                when("Stroke Weight", A::SelectMatching(S::SameStrokeWeight), any),
                 todo("Graphic Style"),
                 todo("Shape"),
                 SEP,
@@ -1151,8 +1251,8 @@ fn select(app: &StencilApp) -> Vec<MenuEntry<A>> {
             "Object",
             vec![
                 when("All on Same Layers", A::SelectSameLayer, any),
-                todo("Clipping Masks"),
-                todo("Stray Points"),
+                when("Clipping Masks", A::SelectMatching(S::ClippingMasks), true),
+                when("Stray Points", A::SelectMatching(S::StrayPoints), true),
                 when("Open Paths", A::SelectMatching(S::OpenPaths), true),
                 when("All Text Objects", A::SelectMatching(S::TextObjects), true),
             ],
@@ -1160,7 +1260,13 @@ fn select(app: &StencilApp) -> Vec<MenuEntry<A>> {
         item("Select by Color…", A::ShowPanel(P::SelectByColor)).into(),
         SEP,
         item("Save Selection…", A::ShowPanel(P::Selections)).into(),
-        todo("Update Selection"),
+        when(
+            "Update Selection",
+            A::UpdateSelection,
+            any && app
+                .active_saved_selection
+                .is_some_and(|i| i < app.saved_selections.len()),
+        ),
         item("Edit Selection…", A::ShowPanel(P::Selections)).into(),
     ]
 }
@@ -1253,30 +1359,39 @@ fn view(app: &StencilApp) -> Vec<MenuEntry<A>> {
             .into(),
         todo("Pixel Preview"),
         todo("Trim View"),
-        todo("Presentation Mode"),
+        item("Presentation Mode", A::TogglePresentationMode)
+            .check(app.presentation_mode)
+            .into(),
         sub(
             "Screen Mode",
-            vec![todo("Normal Screen Mode"), todo("Full Screen Mode")],
+            vec![
+                item("Normal Screen Mode", A::SetScreenMode(false))
+                    .check(!app.fullscreen)
+                    .into(),
+                item("Full Screen Mode", A::SetScreenMode(true))
+                    .check(app.fullscreen)
+                    .into(),
+            ],
         ),
         SEP,
         item("Zoom In", A::ZoomIn)
-            .shortcut(kbd(CMD, Key::Plus))
+            .shortcut(Chord::new(Mods::CMD, Key::Plus))
             .into(),
         item("Zoom Out", A::ZoomOut)
-            .shortcut(kbd(CMD, Key::Minus))
+            .shortcut(Chord::new(Mods::CMD, Key::Minus))
             .into(),
         item("Fit Page in Window", A::FitView)
-            .shortcut(kbd(NONE, Key::F))
+            .shortcut(Chord::new(Mods::NONE, Key::F))
             .into(),
         item("Actual Size", A::ActualSize)
-            .shortcut(kbd(CMD, Key::Num1))
+            .shortcut(Chord::new(Mods::CMD, Key::Num1))
             .into(),
         item("Zoom to Selection", A::ZoomSelection)
-            .shortcut(kbd(cmd_alt(), Key::Num0))
+            .shortcut(Chord::new(CMD_ALT, Key::Num0))
             .enabled(!app.selected_shapes.is_empty())
             .into(),
         item("Center Page", A::CenterView)
-            .shortcut(kbd(NONE, Key::C))
+            .shortcut(Chord::new(Mods::NONE, Key::C))
             .into(),
         sub(
             "Zoom Presets",
@@ -1307,7 +1422,7 @@ fn view(app: &StencilApp) -> Vec<MenuEntry<A>> {
             "Rulers",
             vec![
                 item("Show Rulers", A::ToggleRulers)
-                    .shortcut(kbd(cmd_shift(), Key::R))
+                    .shortcut(Chord::new(CMD_SHIFT, Key::R))
                     .check(app.prefs.show_rulers)
                     .into(),
             ],
@@ -1316,20 +1431,20 @@ fn view(app: &StencilApp) -> Vec<MenuEntry<A>> {
             "Guides",
             vec![
                 item("Show Guides", A::ToggleShowGuides)
-                    .shortcut(kbd(CMD, Key::Semicolon))
+                    .shortcut(Chord::new(Mods::CMD, Key::Semicolon))
                     .check(app.prefs.show_guides)
                     .into(),
                 item("Lock Guides", A::ToggleLockGuides)
-                    .shortcut(kbd(cmd_alt(), Key::Semicolon))
+                    .shortcut(Chord::new(CMD_ALT, Key::Semicolon))
                     .check(app.guides_locked())
                     .enabled(!app.engine.doc.guides.is_empty())
                     .into(),
                 item("Make Guides", A::MakeGuides)
-                    .shortcut(kbd(CMD, Key::Num5))
+                    .shortcut(Chord::new(Mods::CMD, Key::Num5))
                     .enabled(!app.selected_shapes.is_empty())
                     .into(),
                 item("Release Guides", A::ReleaseGuides)
-                    .shortcut(kbd(cmd_alt(), Key::Num5))
+                    .shortcut(Chord::new(CMD_ALT, Key::Num5))
                     .enabled(app.engine.doc.guides.iter().any(|g| !g.locked))
                     .into(),
                 item("Clear Guides", A::ClearGuides)
@@ -1338,19 +1453,19 @@ fn view(app: &StencilApp) -> Vec<MenuEntry<A>> {
             ],
         ),
         item("Smart Guides", A::ToggleSmartGuides)
-            .shortcut(kbd(CMD, Key::U))
+            .shortcut(Chord::new(Mods::CMD, Key::U))
             .check(app.prefs.smart_guides)
             .into(),
         item("Show Grid", A::ToggleGrid)
-            .shortcut(kbd(CMD, Key::Quote))
+            .shortcut(Chord::new(Mods::CMD, Key::Quote))
             .check(app.prefs.show_grid)
             .into(),
         item("Snap to Grid", A::ToggleSnapGrid)
-            .shortcut(kbd(cmd_shift(), Key::Quote))
+            .shortcut(Chord::new(CMD_SHIFT, Key::Quote))
             .check(app.engine.doc.snap.grid)
             .into(),
         item("Snap to Point", A::ToggleSnapPoint)
-            .shortcut(kbd(cmd_alt(), Key::Quote))
+            .shortcut(Chord::new(CMD_ALT, Key::Quote))
             .check(app.engine.doc.snap.points)
             .into(),
         item("Smart Snapping", A::ToggleSmartSnapping)
@@ -1359,11 +1474,11 @@ fn view(app: &StencilApp) -> Vec<MenuEntry<A>> {
         SEP,
         item("Grid Options…", A::ShowPanel(P::PageSetup)).into(),
         item("Show Print Border", A::TogglePrintBorder)
-            .shortcut(kbd(cmd_shift(), Key::P))
+            .shortcut(Chord::new(CMD_SHIFT, Key::P))
             .check(app.prefs.show_print_border)
             .into(),
         item("Show Cut Border", A::ToggleCutBorder)
-            .shortcut(kbd(cmd_shift(), Key::L))
+            .shortcut(Chord::new(CMD_SHIFT, Key::L))
             .check(app.prefs.show_cut_border)
             .into(),
         item("Show Dimensions", A::ToggleDimensions)
@@ -1487,9 +1602,15 @@ fn machine(app: &StencilApp) -> Vec<MenuEntry<A>> {
     let caps = crate::machine_catalog::caps(app.send.model);
     let direct = caps.is_some_and(crate::machine_catalog::direct);
     if !direct {
+        let has_work = app.engine.doc.shape_count() > 0 || !app.engine.doc.images.is_empty();
         let mut entries = vec![
-            item("Make…", A::ShowSend).shortcut(kbd(CMD, Key::L)).into(),
+            item("Make…", A::ShowSend)
+                .shortcut(Chord::new(Mods::CMD, Key::L))
+                .into(),
             item("Page Setup…", A::ShowPanel(P::PageSetup)).into(),
+            SEP,
+            when("Dry Run (G-code)", A::DryRun, has_work),
+            item("Export G-code for Laser…", A::ExportGcode).into(),
         ];
         if app.send.busy {
             entries.push(SEP);
@@ -1498,7 +1619,9 @@ fn machine(app: &StencilApp) -> Vec<MenuEntry<A>> {
         return entries;
     }
     vec![
-        item("Send…", A::ShowSend).shortcut(kbd(CMD, Key::L)).into(),
+        item("Send…", A::ShowSend)
+            .shortcut(Chord::new(Mods::CMD, Key::L))
+            .into(),
         item(
             "Connect / Rescan Devices",
             A::Machine(crate::machine_menu::MachineAction::Rescan),
@@ -1539,7 +1662,11 @@ fn machine(app: &StencilApp) -> Vec<MenuEntry<A>> {
             A::Machine(crate::machine_menu::MachineAction::TestCut),
         )
         .into(),
-        when("Dry Run", A::DryRun, app.engine.doc.shape_count() > 0),
+        when(
+            "Dry Run (G-code)",
+            A::DryRun,
+            app.engine.doc.shape_count() > 0 || !app.engine.doc.images.is_empty(),
+        ),
         item("Cut", A::Machine(crate::machine_menu::MachineAction::Cut))
             .enabled(app.engine.doc.shape_count() > 0)
             .into(),
@@ -1558,7 +1685,7 @@ fn machine(app: &StencilApp) -> Vec<MenuEntry<A>> {
 fn help() -> Vec<MenuEntry<A>> {
     vec![
         item("Documentation", A::HelpManual)
-            .shortcut(kbd(NONE, Key::F1))
+            .shortcut(Chord::new(Mods::NONE, Key::F1))
             .into(),
         item("Keyboard Shortcuts", A::HelpCheatsheet).into(),
         item("Tutorials", A::HelpManual).into(),
@@ -1593,6 +1720,83 @@ mod tests {
                     all_items(children, out);
                 }
             }
+        }
+    }
+
+    /// Every leaf as "Menu › Submenu › Row", with enabled state and command.
+    fn leaves(items: &[MenuItem<A>], prefix: &str, out: &mut Vec<(String, bool, A)>) {
+        fn walk(entries: &[MenuEntry<A>], prefix: &str, out: &mut Vec<(String, bool, A)>) {
+            for entry in entries {
+                let Some(item) = entry.item() else { continue };
+                let path = format!("{prefix} › {}", item.label());
+                if let Some(children) = item.children() {
+                    walk(children, &path, out);
+                } else if let Some(command) = item.command() {
+                    out.push((path, item.is_enabled(), *command));
+                }
+            }
+        }
+        for item in items {
+            let path = if prefix.is_empty() {
+                item.label().to_string()
+            } else {
+                format!("{prefix} › {}", item.label())
+            };
+            if let Some(children) = item.children() {
+                walk(children, &path, out);
+            } else if let Some(command) = item.command() {
+                out.push((path, item.is_enabled(), *command));
+            }
+        }
+    }
+
+    /// A menu path that is live must do something: a `NotYet` row is a planned row and
+    /// stays disabled. This is the sweep that would have caught Dry Run doing nothing.
+    #[test]
+    fn every_enabled_menu_row_has_a_handler_and_the_phase_paths_are_there() {
+        let mut app = StencilApp::new(None);
+        app.engine
+            .run(stencilcraft_engine::Command::ShapeAddRect {
+                x: 10.0,
+                y: 10.0,
+                width: 20.0,
+                height: 20.0,
+            })
+            .expect("add a shape");
+        let mut out = Vec::new();
+        leaves(&build(&app), "", &mut out);
+
+        for (path, enabled, action) in &out {
+            if *enabled {
+                assert_ne!(
+                    *action,
+                    A::NotYet,
+                    "the enabled menu row {path:?} is a placeholder"
+                );
+            }
+        }
+        assert!(
+            out.iter()
+                .any(|(_, enabled, action)| !enabled && *action == A::NotYet),
+            "the table still names its planned rows explicitly"
+        );
+
+        for path in [
+            "Machine › Dry Run (G-code)",
+            "Machine › Export G-code for Laser…",
+            "File › Open…",
+            "File › Save As…",
+            "File › Import › Image…",
+            "File › Import › SVG…",
+            "File › Import › DXF…",
+            "File › Export › Export As SVG…",
+            "File › Export › DXF (R2000 ASCII)…",
+        ] {
+            let row = out
+                .iter()
+                .find(|(p, _, _)| p == path)
+                .unwrap_or_else(|| panic!("no menu row {path:?}"));
+            assert!(row.1, "the menu row {path:?} is enabled on a document");
         }
     }
 
@@ -1703,7 +1907,11 @@ mod tests {
             "Make",
             "Release",
             "Simplify…",
+            "Reverse Path Direction",
+            "Add Anchor Points",
             "Join",
+            "Average & Join",
+            "Clean Up",
             "Break at Point",
             "Offset Path…",
             "Outline Stroke",
@@ -1724,6 +1932,14 @@ mod tests {
             "Vertical Distribute Bottom",
             "Fill Color",
             "Stroke Color",
+            "Fill & Stroke",
+            "Stroke Weight",
+            "Reselect",
+            "Clipping Masks",
+            "Stray Points",
+            "All Artwork Above",
+            "Other Layers",
+            "Unselected Artwork",
             "Replicate",
             "Offset",
             "Zoom to Selection",
@@ -1740,10 +1956,20 @@ mod tests {
             "Clear Guides",
             "Paste in Back",
             "Create Outlines",
+            "Bold",
+            "Italic",
+            "UPPERCASE",
+            "lowercase",
+            "Title Case",
+            "Sentence case",
             "Ungroup to Letters",
             "Next Object Above",
             "Next Object Below",
             "Detach Lines",
+            "Close All",
+            "Revert",
+            "Place…",
+            "Export Selection…",
         ] {
             let found: Vec<_> = items.iter().filter(|(l, ..)| l == wired).collect();
             assert!(!found.is_empty(), "missing {wired}");
@@ -1813,6 +2039,15 @@ mod tests {
         let mut idle = Vec::new();
         walk(&machine(&app), &mut idle);
         assert!(!idle.iter().any(|(_, _, action)| *action == A::CancelSend));
+        assert!(
+            idle.iter()
+                .any(|(label, _, action)| label == "Dry Run (G-code)" && *action == A::DryRun)
+        );
+        assert!(
+            idle.iter()
+                .any(|(label, _, action)| label == "Export G-code for Laser…"
+                    && *action == A::ExportGcode)
+        );
 
         app.send.busy = true;
         let mut busy = Vec::new();

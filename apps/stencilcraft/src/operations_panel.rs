@@ -1,8 +1,8 @@
 use crate::StencilApp;
 use crate::bulk::BulkKind;
 use crate::rows::{
-    EYE_COLUMN, Highlight, LINK_COLUMN, LOCK_COLUMN, MembersDrag, NAME_COLUMN, OpKey,
-    OpReorderDrag, OpRowInfo, OpSource, OpsDrag, RowVisual, ShapesDrag, operation_icon,
+    EYE_COLUMN, GeometryDrag, Highlight, LINK_COLUMN, LOCK_COLUMN, MembersDrag, NAME_COLUMN, OpKey,
+    OpReorderDrag, OpRowInfo, OpSource, OpsDrag, RowVisual, operation_icon,
 };
 use craft_behavior::{EditEvent, IconId, Selection};
 use craft_theme::{ControlSize, Srgba};
@@ -12,6 +12,7 @@ use craft_ui::contract::{
     Bind, CollectionEvent, ColumnSpec, Entry, Props as _, Show as _, ShowCollection as _,
     ShowContainer as _, ToggleColumn, Trigger,
 };
+use craft_ui::layout_components::Row;
 use craft_ui::list::{List, ListRow, RowEvent, RowInk, ToggleCell, ToggleFace, ToggleState};
 use craft_ui::menu::{Menu, MenuItem};
 use craft_ui::primitives::IconSpec;
@@ -39,6 +40,7 @@ impl StencilApp {
         self.operation_color_popup(ui);
         self.profile_color_popup(ui);
         self.profile_link_confirm_dialog(ui);
+        self.profile_apply_confirm_dialog(ui);
         self.profile_settings_popup(ui);
     }
 
@@ -122,6 +124,7 @@ impl StencilApp {
             OpAct::Settings => {
                 self.op_settings = Some((id, anchor));
                 self.op_settings_open = true;
+                self.op_settings_engine = Some(self.engine.instance_id());
             }
             OpAct::Kind(kind) => self.set_operation_kind(id, kind),
             OpAct::Up => self.run_command(Command::Document(DocumentCommand::OperationMove {
@@ -132,6 +135,21 @@ impl StencilApp {
                 from: index,
                 to: index + 1,
             })),
+            OpAct::ClearMembers => {
+                let members = self
+                    .engine
+                    .doc
+                    .operations
+                    .get(index)
+                    .map(|op| op.members.clone())
+                    .unwrap_or_default();
+                if !members.is_empty() {
+                    self.run_command(Command::Document(DocumentCommand::OperationRemoveMembers {
+                        id,
+                        ids: members,
+                    }));
+                }
+            }
             OpAct::Delete => {
                 self.run_command(Command::Document(DocumentCommand::OperationDelete { id }))
             }
@@ -186,8 +204,8 @@ impl StencilApp {
                     let Some(OpKey::Op(target)) = at.key().copied() else {
                         continue;
                     };
-                    if let Some(ShapesDrag(ids)) = payload.get::<ShapesDrag>() {
-                        self.add_shapes_to_operation(target, ids);
+                    if let Some(drag) = payload.get::<GeometryDrag>() {
+                        self.add_geometry_to_operation(target, drag);
                     } else if let Some(drag) = payload.get::<OpsDrag>() {
                         match drag {
                             OpsDrag::Members(drag) => {
@@ -214,23 +232,26 @@ impl StencilApp {
                         } else if after.column == LINK_COLUMN {
                             let id = op.id;
                             let name = op.name.clone();
-                            let color =
-                                crate::operations::matching_profile(op, &self.prefs.profiles)
-                                    .map(|profile| profile.color.clone());
-                            if after.on {
-                                self.detached_ops.remove(&id);
-                                if let Some(color) = color {
-                                    self.run_command(Command::Document(
-                                        DocumentCommand::OperationSetColor {
-                                            id,
-                                            color: Some(color),
-                                        },
-                                    ));
-                                }
-                                self.status = format!("linked operation {name}");
-                            } else {
+                            let candidate =
+                                crate::operations::link_candidate(op, &self.prefs.profiles)
+                                    .map(|profile| profile.name.clone());
+                            if !after.on {
                                 self.detached_ops.insert(id);
                                 self.status = format!("unlinked operation {name}");
+                            } else if let Some(index) =
+                                self.prefs.profiles.iter().position(|profile| {
+                                    profile.name == op.name
+                                        || Some(&profile.name) == candidate.as_ref()
+                                })
+                            {
+                                // Linking means applying the profile that runs this
+                                // kind, asking first when the settings differ.
+                                self.detached_ops.remove(&id);
+                                self.request_profile_link_to(index, &[id]);
+                            } else {
+                                self.status = format!(
+                                    "no profile runs {name}: create one from a definition first"
+                                );
                             }
                         } else if after.column == LOCK_COLUMN {
                             self.run_command(Command::Document(
@@ -256,7 +277,7 @@ impl StencilApp {
         target: u64,
     ) {
         // Shift (or the platform copy key) adds without removing from the source.
-        let shift = ui.input(|i| i.modifiers.shift);
+        let shift = craft_ui::runtime::pointer::mods(ui.ctx()).shift;
         let copy = matches!(op, craft_behavior::DropOperation::Copy) || shift;
         let members: Vec<(u64, u64)> = match drag.grabbed {
             Some(grabbed) if shift => vec![grabbed],
@@ -319,6 +340,7 @@ impl StencilApp {
         if let Some((id, anchor)) = hits.settings_click.take() {
             self.op_settings = Some((id, anchor));
             self.op_settings_open = true;
+            self.op_settings_engine = Some(self.engine.instance_id());
         }
         if let Some(id) = hits.delete_click.take() {
             self.run_command(Command::Document(DocumentCommand::OperationDelete { id }));
@@ -350,10 +372,27 @@ impl StencilApp {
     /// the selected operation wins, and the arrange shortcut leaves the keys unconsumed
     /// then (`arrange_owns_bracket_keys`).
     fn move_selected_operation(&mut self, ui: &egui::Ui) {
+        if self.modal_open()
+            || crate::framework::editing_text(ui.ctx())
+            || craft_ui::runtime::overlay::any_open(
+                ui.ctx(),
+                craft_ui::runtime::overlay::OpenFilter::Modal,
+            )
+            || !craft_ui::runtime::overlay::open_popups(ui.ctx()).is_empty()
+        {
+            return;
+        }
         if let Some(OpKey::Op(id)) = self.op_selection.lead {
-            let up = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::OpenBracket));
-            let down =
-                ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::CloseBracket));
+            let up = crate::framework::take_shortcut(
+                ui.ctx(),
+                craft_keymap::Mods::CTRL,
+                craft_keymap::Key::OpenBracket,
+            );
+            let down = crate::framework::take_shortcut(
+                ui.ctx(),
+                craft_keymap::Mods::CTRL,
+                craft_keymap::Key::CloseBracket,
+            );
             let Some(index) = self.operation_index(id) else {
                 return;
             };
@@ -402,6 +441,15 @@ impl StencilApp {
             if let Some(n) = layers::pass_number(doc, index) {
                 parts.push(format!("Pass {n}"));
             }
+            // An explicit Fill or Raster choice is not visible in the icon, so the row says it.
+            if op.settings.strategy.is_some()
+                && op.kind.process() == Some(stencilcraft_doc::Process::Laser)
+            {
+                parts.push(format!(
+                    "Laser ({})",
+                    crate::operations::strategy_label(op.effective_strategy())
+                ));
+            }
             if !op.name.eq_ignore_ascii_case(op.kind_name()) {
                 parts.push(crate::operations::emission_label(op.kind));
             }
@@ -429,6 +477,11 @@ impl StencilApp {
             if open {
                 for &shape in &op.members {
                     let member = OpKey::Member { op: op.id, shape };
+                    // A placed image is named by its file, a shape by its id.
+                    let (label, icon) = match self.engine.doc.get_image(shape) {
+                        Some(image) => (image.name.clone(), IconId::new("image")),
+                        None => (format!("#{shape}"), IconId::new("spline")),
+                    };
                     op_rows.push(OpRowInfo {
                         key: member,
                         depth: 1,
@@ -439,9 +492,9 @@ impl StencilApp {
                     visuals.push((
                         member,
                         RowVisual {
-                            label: format!("#{shape} · {}", op.name),
+                            label: format!("{label} · {}", op.name),
                             detail: String::new(),
-                            icon: Some(IconId::new("spline")),
+                            icon: Some(icon),
                             swatch: None,
                             dimmed: false,
                         },
@@ -488,7 +541,7 @@ impl StencilApp {
                     OpKey::Op(id) => Some(OpsDrag::Reorder(OpReorderDrag { id })),
                 },
             )
-            .takes_drop(craft_ui::contract::DropKind::new::<ShapesDrag>(
+            .takes_drop(craft_ui::contract::DropKind::new::<GeometryDrag>(
                 craft_ui::contract::DropPlace::Onto,
                 move |_, at| onto_operation(at),
             ))
@@ -525,8 +578,18 @@ impl StencilApp {
             self.operation_context_menu(ui, index, &out.response, list.hits);
         }
         // F2 renames the selected operation, as the Rename menu item does.
-        let f2 = ui.memory(|memory| memory.focused().is_none())
-            && ui.input(|input| input.key_pressed(egui::Key::F2));
+        let f2 = !self.modal_open()
+            && !crate::framework::editing_text(ui.ctx())
+            && !craft_ui::runtime::overlay::any_open(
+                ui.ctx(),
+                craft_ui::runtime::overlay::OpenFilter::Modal,
+            )
+            && craft_ui::runtime::overlay::open_popups(ui.ctx()).is_empty()
+            && crate::framework::take_shortcut(
+                ui.ctx(),
+                craft_keymap::Mods::NONE,
+                craft_keymap::Key::F2,
+            );
         if f2 && let Some(OpKey::Op(id)) = selection.items.first().copied() {
             *list.hits.rename_f2.borrow_mut() = Some((id, out.response.clone()));
         }
@@ -559,6 +622,12 @@ impl StencilApp {
             }
             if index + 1 < count {
                 entries.push((format!("Move down {name}"), OpAct::Down));
+            }
+            if !op.members.is_empty() {
+                entries.push((
+                    format!("Remove all members from {name}"),
+                    OpAct::ClearMembers,
+                ));
             }
             entries.push((format!("Delete {name}"), OpAct::Delete));
             let mut chosen = None;
@@ -597,10 +666,14 @@ impl StencilApp {
                             Some(name) => {
                                 format!("Unlink Profile {name}")
                             }
+                            // Name the profile the glyph would link: the one that
+                            // runs this operation's kind and strategy.
                             None => format!(
                                 "Link Profile {}",
-                                crate::operations::matching_profile(op, &self.prefs.profiles)
-                                    .map_or(op.name.as_str(), |profile| { profile.name.as_str() })
+                                crate::operations::link_candidate(op, &self.prefs.profiles)
+                                    .map_or("no matching profile", |profile| {
+                                        profile.name.as_str()
+                                    })
                             ),
                         },
                     )
@@ -638,8 +711,9 @@ impl StencilApp {
         }
         if let OpKey::Op(id) = *key
             && let Some(op) = doc.operations.iter().find(|op| op.id == id)
-            && !op.members.is_empty()
         {
+            // Grouped even with no members: the row keeps its actions (delete included) and
+            // the disclosure arrow, so an emptied operation is never stuck in the list.
             row = row.group(self.open_ops.contains(&op.id));
         }
         if let Some(v) = visual {
@@ -677,7 +751,7 @@ impl StencilApp {
             row = row.trailing_field(
                 Swatch::new(format!("Colour {name}"), Srgba::from(col)),
                 move |out| {
-                    if out.response.clicked() {
+                    if out.clicked {
                         *hit.borrow_mut() = Some((id, out.response));
                     }
                 },
@@ -697,7 +771,7 @@ impl StencilApp {
                     .label(format!("Operation settings {label}"))
                     .size(ControlSize::Sm),
                 move |out| {
-                    if out.response.clicked() {
+                    if out.clicked() {
                         *settings_hit.borrow_mut() = Some((id, out.response));
                     }
                 },
@@ -707,7 +781,7 @@ impl StencilApp {
                     .label(format!("Delete operation {label}"))
                     .size(ControlSize::Sm),
                 move |out| {
-                    if out.response.clicked() {
+                    if out.clicked() {
                         *delete_hit.borrow_mut() = Some(id);
                     }
                 },
@@ -718,7 +792,7 @@ impl StencilApp {
                     .label(format!("Rename {label}"))
                     .size(ControlSize::Sm),
                 move |out| {
-                    if out.response.clicked() {
+                    if out.clicked() {
                         *rename_hit.borrow_mut() = Some((id, out.response));
                     }
                 },
@@ -738,7 +812,7 @@ impl StencilApp {
                     .label(format!("Remove #{shape} from {name}"))
                     .size(ControlSize::Sm),
                 move |out| {
-                    if out.response.clicked() {
+                    if out.clicked() {
                         *hit.borrow_mut() = Some((op, shape));
                     }
                 },
@@ -753,6 +827,7 @@ impl StencilApp {
 enum OpAct {
     Rename,
     Settings,
+    ClearMembers,
     Kind(stencilcraft_doc::OperationKind),
     Up,
     Down,
@@ -789,13 +864,12 @@ struct OpListCtx<'a> {
 
 /// The footer buttons: new operation from the selection, the variants menu, add to current.
 fn new_operation_footer(ui: &mut egui::Ui, bulk: &mut Option<BulkKind>, add_to_current: &mut bool) {
-    ui.horizontal(|ui| {
+    Row::new().show(ui, |ui, _| {
         // A new operation over the selection; the chevron lists the variants.
         if IconButton::new(IconId::new("new_layer"))
             .label("New operation from all selected")
             .size(ControlSize::Sm)
             .show(ui)
-            .response
             .clicked()
         {
             *bulk = Some(BulkKind::AllSelected);
@@ -826,9 +900,8 @@ fn new_operation_footer(ui: &mut egui::Ui, bulk: &mut Option<BulkKind>, add_to_c
         if IconButton::new(IconId::new("link_layers"))
             .label("Add selected to current operation")
             .size(ControlSize::Sm)
+            .tooltip("Add the selected shapes to the current operation")
             .show(ui)
-            .response
-            .on_hover_text("Add the selected shapes to the current operation")
             .clicked()
         {
             *add_to_current = true;
@@ -925,7 +998,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx).unwrap();
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let anchor = ui.label("row");
+            let anchor = craft_ui::display::Text::new("row").show(ui);
             app.apply_row_action(first, 0, OpAct::Down, anchor);
         });
         output.textures_delta.clear();
@@ -950,6 +1023,42 @@ mod tests {
             "the dropped operation moved above the target"
         );
         assert_eq!(app.engine.doc.operations[1].id, first);
+    }
+
+    #[test]
+    fn an_operation_emptied_of_members_can_still_be_deleted() {
+        let mut app = app_with_operations();
+        let id = app.engine.doc.operations[0].id;
+        let members = app.engine.doc.operations[0].members.clone();
+
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx).unwrap();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let anchor = craft_ui::display::Text::new("row").show(ui);
+            app.apply_row_action(id, 0, OpAct::ClearMembers, anchor);
+        });
+        output.textures_delta.clear();
+        assert!(
+            app.engine.doc.operations[0].members.is_empty(),
+            "the row menu empties the operation"
+        );
+        let _ = members;
+
+        // A childless operation still groups its row (the disclosure arrow's anchor), so its
+        // actions, delete among them, stay reachable.
+        let doc = &app.engine.doc;
+        let op = &doc.operations[0];
+        assert_eq!(op.id, id);
+        output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let anchor = craft_ui::display::Text::new("row").show(ui);
+            app.apply_row_action(id, 0, OpAct::Delete, anchor);
+        });
+        output.textures_delta.clear();
+
+        assert!(
+            app.engine.doc.operations.iter().all(|op| op.id != id),
+            "a childless operation is deleted"
+        );
     }
 
     #[test]

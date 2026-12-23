@@ -116,6 +116,15 @@ pub enum Command {
     /// Remove multiple shapes as one undoable document edit.
     #[serde(rename = "shapes.remove")]
     ShapesRemove { ids: Vec<u64> },
+    /// Remove shapes and placed images together as one undoable document edit: what Delete
+    /// does with a mixed selection.
+    #[serde(rename = "objects.remove")]
+    ObjectsRemove {
+        #[serde(default)]
+        shape_ids: Vec<u64>,
+        #[serde(default)]
+        image_ids: Vec<u64>,
+    },
     /// Duplicate one or more shapes as one undoable edit, moved by `dx_mm`/`dy_mm` (default 0:
     /// at their exact positions).
     #[serde(rename = "shapes.duplicate")]
@@ -299,7 +308,8 @@ pub enum Command {
     #[serde(rename = "image.fit-board")]
     ImageFitBoard { id: u64 },
 
-    /// Move/resize a placed image, millimetres.
+    /// Move/resize a placed image, millimetres. `rotation_deg` (when given) turns it clockwise
+    /// about its centre, in degrees; omitted keeps the current turn.
     #[serde(rename = "image.set-bounds")]
     ImageSetBounds {
         id: u64,
@@ -307,6 +317,8 @@ pub enum Command {
         y: f64,
         width: f64,
         height: f64,
+        #[serde(default)]
+        rotation_deg: Option<f64>,
     },
 
     /// Trace a placed image into closed paths (`options` as
@@ -416,6 +428,51 @@ pub enum Command {
         #[serde(default)]
         b_end: Option<PathEnd>,
     },
+    /// Average the endpoints of two open contours (or both ends of one open contour) to their
+    /// midpoint and fuse them into a single node (`Object › Path › Average & Join`).
+    #[serde(rename = "path.average-and-join")]
+    PathAverageAndJoin {
+        a: u64,
+        #[serde(default)]
+        a_contour: usize,
+        b: u64,
+        #[serde(default)]
+        b_contour: usize,
+        #[serde(default)]
+        a_end: Option<PathEnd>,
+        #[serde(default)]
+        b_end: Option<PathEnd>,
+    },
+    /// Remove stray points (isolated move points with no drawing segments) and empty contours
+    /// from the document, or from `ids` when non-empty (`Object › Path › Clean Up`).
+    #[serde(rename = "path.clean-up")]
+    PathCleanUp {
+        #[serde(default)]
+        ids: Vec<u64>,
+    },
+    /// Split each target shape's bounding box into a `rows × columns` grid of cut rectangles
+    /// (`Object › Path › Split Into Grid…`).
+    #[serde(rename = "path.split-into-grid")]
+    PathSplitIntoGrid {
+        ids: Vec<u64>,
+        rows: u32,
+        columns: u32,
+        #[serde(default)]
+        row_gutter_mm: f64,
+        #[serde(default)]
+        col_gutter_mm: f64,
+    },
+    /// Add corner crop/trim marks around the union bounding box of `ids` (or all visible shapes
+    /// when `ids` is empty) (`Object › Create Trim Marks`).
+    #[serde(rename = "shapes.create-trim-marks")]
+    ShapesCreateTrimMarks {
+        #[serde(default)]
+        ids: Vec<u64>,
+        #[serde(default = "default_trim_mark_length_mm")]
+        length_mm: f64,
+        #[serde(default = "default_trim_mark_offset_mm")]
+        offset_mm: f64,
+    },
     /// Close an open contour (coincident ends merge, otherwise a closing line is added).
     #[serde(rename = "path.close")]
     PathClose {
@@ -455,6 +512,12 @@ pub enum Command {
     /// Refit paths with fewer nodes, staying within `tolerance_mm` of the original.
     #[serde(rename = "path.simplify")]
     PathSimplify { ids: Vec<u64>, tolerance_mm: f64 },
+    /// Reverse the direction (winding / cutting order) of every contour in the shapes.
+    #[serde(rename = "path.reverse")]
+    PathReverse { ids: Vec<u64> },
+    /// Insert a midpoint anchor on every segment of every contour in the shapes.
+    #[serde(rename = "path.add-anchor-points")]
+    PathAddAnchorPoints { ids: Vec<u64> },
     /// Replace each stroked path with the filled contour of a stroke `width_mm` wide.
     #[serde(rename = "path.outline-stroke")]
     PathOutlineStroke {
@@ -484,12 +547,13 @@ pub enum Command {
     /// without a fill are left as they are.
     #[serde(rename = "shapes.detach-lines")]
     ShapesDetachLines { ids: Vec<u64>, width_mm: f64 },
-    /// Nesting (Silhouette's Nesting panel): pack the selected shapes onto the page as
-    /// tightly as they go, `spacing_mm` apart, turning them in `rotation_step_deg` steps (0 keeps
-    /// them upright). `algorithm` is `bounding-box` (default) or `voxel`; voxel packs rasterised
-    /// shapes on a `voxel_mm` cell (0.1–10) so concave pieces can use the gaps, and falls back to
-    /// bounding boxes when it cannot place every piece. One undo step; an error when they do not
-    /// fit on the page.
+    /// Nesting (Silhouette's Nesting panel): pack the selected shapes and placed images onto
+    /// the page as tightly as they go, `spacing_mm` apart, turning them in
+    /// `rotation_step_deg` steps (0 keeps them upright). `algorithm` is `bounding-box`
+    /// (default) or `voxel`; voxel packs rasterised shapes and an image's alpha silhouette on a
+    /// `voxel_mm` cell (0.1–10) so concave pieces and transparent margins can share a gap, and
+    /// falls back to bounding boxes when it cannot place every piece. One undo step; an error
+    /// when they do not fit on the page.
     #[serde(rename = "shapes.nest")]
     ShapesNest {
         ids: Vec<u64>,
@@ -605,6 +669,15 @@ pub enum Command {
     /// Change some of a text object's parameters and lay it out again.
     #[serde(rename = "text.edit")]
     TextEdit(text::TextEdit),
+    /// Convert the letter case of one or more live text objects in place.
+    #[serde(rename = "text.change-case")]
+    TextChangeCase { ids: Vec<u64>, case: text::TextCase },
+    /// Find and replace text across live text objects in place.
+    #[serde(rename = "text.replace-all")]
+    TextReplaceAll(text::TextReplaceAll),
+    /// Convert straight quotes, double/triple hyphens and ellipses into typographic punctuation.
+    #[serde(rename = "text.smart-punctuation")]
+    TextSmartPunctuation(text::TextSmartPunctuation),
     /// Keep the outlines as plain cut paths; the text is no longer editable.
     #[serde(rename = "text.to-outlines")]
     TextToOutlines { ids: Vec<u64> },
@@ -710,6 +783,14 @@ fn default_miter_limit() -> f64 {
     stencilcraft_kerf::DEFAULT_MITER_LIMIT
 }
 
+fn default_trim_mark_length_mm() -> f64 {
+    6.0
+}
+
+fn default_trim_mark_offset_mm() -> f64 {
+    2.0
+}
+
 /// Largest `count` a replicate command accepts, and most shapes one may add.
 const MAX_REPLICATE_COUNT: u32 = 1000;
 const MAX_REPLICATED_SHAPES: usize = 10_000;
@@ -728,6 +809,10 @@ pub enum Effect {
     },
     ShapesRemoved {
         ids: Vec<u64>,
+    },
+    ObjectsRemoved {
+        shape_ids: Vec<u64>,
+        image_ids: Vec<u64>,
     },
     ShapeTransformed {
         id: u64,
@@ -809,6 +894,8 @@ struct History {
 
 #[derive(Debug, Clone)]
 struct MappingSnapshot {
+    /// Restore the namespace of the shape and layer IDs on undo, redo or rollback.
+    instance_id: u64,
     shape_nodes: BTreeMap<u64, u64>,
     node_shapes: BTreeMap<u64, u64>,
     node_layers: BTreeMap<u64, usize>,
@@ -894,8 +981,7 @@ pub struct NewShapeStyle {
 /// VectorCraft supplies the actual editing session and reusable geometry commands. StencilCraft
 /// keeps its production document as the stable public model and adapts operations at this boundary.
 pub struct Engine {
-    /// Identifies this engine instance for its whole life, whatever its document holds. A
-    /// document replaced by opening another gets a new engine and so a new id.
+    /// Identifies the current document, including when a command replaces it in this engine.
     instance_id: u64,
     pub doc: Document,
     history: History,
@@ -923,9 +1009,8 @@ impl Default for Engine {
 static NEXT_ENGINE_INSTANCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Engine {
-    /// The id of this engine instance: it stays the same while commands edit the document
-    /// and changes when another document replaces it, so a caller can tell that a document
-    /// it saw earlier is gone.
+    /// Stable across edits to the same document. Replacing the document allocates a new
+    /// identity, and undo or redo restores the identity of the document it brings back.
     pub fn instance_id(&self) -> u64 {
         self.instance_id
     }
@@ -935,6 +1020,11 @@ impl Engine {
     /// undone shape id may now be reused.
     pub fn revision(&self) -> u64 {
         self.history.revision
+    }
+
+    fn replace_document(&mut self, doc: Document) {
+        self.instance_id = NEXT_ENGINE_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.doc = doc;
     }
 
     pub fn new(doc: Document) -> Self {
@@ -1004,6 +1094,7 @@ impl Engine {
                 | Command::LayerRemove { .. }
                 | Command::ImagePlace { .. }
                 | Command::ImageRemove { .. }
+                | Command::ObjectsRemove { .. }
                 | Command::ImageFitBoard { .. }
                 | Command::ImageSetBounds { .. }
                 | Command::ImageTrace { .. }
@@ -1018,6 +1109,10 @@ impl Engine {
                 | Command::ImageRectify { .. }
                 | Command::PathBreak { .. }
                 | Command::PathJoin { .. }
+                | Command::PathAverageAndJoin { .. }
+                | Command::PathCleanUp { .. }
+                | Command::PathSplitIntoGrid { .. }
+                | Command::ShapesCreateTrimMarks { .. }
                 | Command::PathClose { .. }
                 | Command::PathAverageNodes { .. }
                 | Command::PathMergeNodes { .. }
@@ -1025,6 +1120,8 @@ impl Engine {
                 | Command::PathSetNodeType { .. }
                 | Command::PathSetSegment { .. }
                 | Command::PathSimplify { .. }
+                | Command::PathReverse { .. }
+                | Command::PathAddAnchorPoints { .. }
                 | Command::PathOutlineStroke { .. }
                 | Command::ShapesMakeCompound { .. }
                 | Command::ShapesReleaseCompound { .. }
@@ -1037,6 +1134,9 @@ impl Engine {
                 | Command::ShapesSetHidden { .. }
                 | Command::TextAdd(_)
                 | Command::TextEdit(_)
+                | Command::TextChangeCase { .. }
+                | Command::TextReplaceAll(_)
+                | Command::TextSmartPunctuation(_)
                 | Command::TextToOutlines { .. }
                 | Command::TextUngroup { .. }
                 | Command::TextMonogram(_)
@@ -1237,6 +1337,44 @@ impl Engine {
             Command::Production(c) => production::execute(&mut self.doc, c),
             Command::ShapeRemove { id } => self.remove_shapes(&[id], "shape.remove"),
             Command::ShapesRemove { ids } => self.remove_shapes(&ids, "shapes.remove"),
+            Command::ObjectsRemove {
+                shape_ids,
+                image_ids,
+            } => {
+                let unique = |ids: &[u64]| {
+                    std::collections::BTreeSet::from_iter(ids.iter().copied()).len() == ids.len()
+                };
+                if (shape_ids.is_empty() && image_ids.is_empty())
+                    || !unique(&shape_ids)
+                    || !unique(&image_ids)
+                {
+                    return Err(EngineError::Invalid(
+                        "objects.remove: expected unique shape and image ids, at least one"
+                            .to_string(),
+                    ));
+                }
+                // Check every image first, so a bad id leaves the shapes alone too.
+                for id in &image_ids {
+                    if self.doc.get_image(*id).is_none() {
+                        return Err(no_image("objects.remove", *id));
+                    }
+                }
+                if !shape_ids.is_empty() {
+                    self.remove_shapes(&shape_ids, "objects.remove")?;
+                }
+                self.doc
+                    .images
+                    .retain(|image| !image_ids.contains(&image.id));
+                for operation in &mut self.doc.operations {
+                    operation
+                        .members
+                        .retain(|member| !image_ids.contains(member));
+                }
+                Ok(Effect::ObjectsRemoved {
+                    shape_ids,
+                    image_ids,
+                })
+            }
             Command::ShapesAffine { ids, matrix } => {
                 const NAME: &str = "shapes.affine";
                 let [a, b, c, d, _, _] = matrix;
@@ -1694,7 +1832,7 @@ impl Engine {
                         "document.new: {width_mm}×{height_mm} is not a positive finite board"
                     )));
                 }
-                self.doc = Document {
+                self.replace_document(Document {
                     board: stencilcraft_doc::Board {
                         width_mm,
                         height_mm,
@@ -1703,7 +1841,7 @@ impl Engine {
                     layers: vec![stencilcraft_doc::Layer::new("base")],
                     next_shape_id: 1,
                     ..Document::default()
-                };
+                });
                 Ok(Effect::DocumentReset)
             }
             Command::ImagePlace { image } => Ok(Effect::ImageAdded {
@@ -1714,6 +1852,9 @@ impl Engine {
                 self.doc.images.retain(|image| image.id != id);
                 if self.doc.images.len() == before {
                     return Err(no_image("image.remove", id));
+                }
+                for operation in &mut self.doc.operations {
+                    operation.members.retain(|member| *member != id);
                 }
                 Ok(Effect::ImageRemoved { id })
             }
@@ -1741,7 +1882,13 @@ impl Engine {
                 y,
                 width,
                 height,
+                rotation_deg,
             } => {
+                if rotation_deg.is_some_and(|deg| !deg.is_finite()) {
+                    return Err(EngineError::Invalid(
+                        "image.set-bounds: the rotation must be a finite angle".to_string(),
+                    ));
+                }
                 let image = self
                     .doc
                     .images
@@ -1752,6 +1899,9 @@ impl Engine {
                 image.y_mm = y;
                 image.width_mm = width;
                 image.height_mm = height;
+                if let Some(deg) = rotation_deg {
+                    image.rotation_deg = normalized_deg(deg);
+                }
                 self.doc.validate().map_err(invalid("image.set-bounds"))?;
                 Ok(Effect::ImageChanged { id })
             }
@@ -1809,6 +1959,7 @@ impl Engine {
                         y_mm: 0.0,
                         width_mm,
                         height_mm,
+                        rotation_deg: 0.0,
                         ..straight
                     };
                 }
@@ -1883,7 +2034,10 @@ impl Engine {
                 );
                 let points: Vec<[f64; 2]> = points_mm
                     .iter()
-                    .map(|p| [(p[0] - image.x_mm) * sx, (p[1] - image.y_mm) * sy])
+                    .map(|p| {
+                        let local = image.to_local(kurbo::Point::new(p[0], p[1]));
+                        [local.x * sx, local.y * sy]
+                    })
                     .collect();
                 let pixels = stencilcraft_raster::image_pixels(image)
                     .and_then(|pixels| {
@@ -1915,8 +2069,9 @@ impl Engine {
                     )));
                 }
                 // The pixel under the point; one off the image changes nothing.
-                let u = (x_mm - image.x_mm) / image.width_mm * f64::from(image.width_px);
-                let v = (y_mm - image.y_mm) / image.height_mm * f64::from(image.height_px);
+                let local = image.to_local(kurbo::Point::new(x_mm, y_mm));
+                let u = local.x / image.width_mm * f64::from(image.width_px);
+                let v = local.y / image.height_mm * f64::from(image.height_px);
                 if !(u >= 0.0
                     && v >= 0.0
                     && u < f64::from(image.width_px)
@@ -1950,6 +2105,27 @@ impl Engine {
                 a_end,
                 b_end,
             } => self.join_paths((a, a_contour, a_end), (b, b_contour, b_end)),
+            Command::PathAverageAndJoin {
+                a,
+                a_contour,
+                b,
+                b_contour,
+                a_end,
+                b_end,
+            } => self.average_and_join_paths((a, a_contour, a_end), (b, b_contour, b_end)),
+            Command::PathCleanUp { ids } => self.clean_up_paths(&ids),
+            Command::PathSplitIntoGrid {
+                ids,
+                rows,
+                columns,
+                row_gutter_mm,
+                col_gutter_mm,
+            } => self.split_into_grid(&ids, rows, columns, row_gutter_mm, col_gutter_mm),
+            Command::ShapesCreateTrimMarks {
+                ids,
+                length_mm,
+                offset_mm,
+            } => self.create_trim_marks(&ids, length_mm, offset_mm),
             Command::PathClose { id, contour } => {
                 self.edit_anchors(id, "path.close", |p| path_edit::close(p, contour))
             }
@@ -1990,6 +2166,12 @@ impl Engine {
                     *p = vectorcraft_pathops::simplify(p, tolerance_mm);
                     Ok(())
                 })
+            }
+            Command::PathReverse { ids } => {
+                self.edit_each(&ids, "path.reverse", path_edit::reverse)
+            }
+            Command::PathAddAnchorPoints { ids } => {
+                self.edit_each(&ids, "path.add-anchor-points", path_edit::add_anchor_points)
             }
             Command::PathOutlineStroke {
                 ids,
@@ -2083,6 +2265,20 @@ impl Engine {
                     self.vector_transform(&shape_ids, map, NAME)?;
                     moved.extend(shape_ids);
                 }
+                // A placed image has no vector node: its placement is the move.
+                for image_move in outcome.images {
+                    let image = self
+                        .doc
+                        .images
+                        .iter_mut()
+                        .find(|image| image.id == image_move.id)
+                        .ok_or_else(|| no_image(NAME, image_move.id))?;
+                    image.x_mm = image_move.x_mm;
+                    image.y_mm = image_move.y_mm;
+                    image.rotation_deg = normalized_deg(image_move.rotation_deg);
+                    moved.push(image_move.id);
+                }
+                self.doc.validate().map_err(invalid(NAME))?;
                 Ok(Effect::ShapesNested {
                     ids: moved,
                     algorithm,
@@ -2118,6 +2314,9 @@ impl Engine {
             | Command::GenerateRelease(_) => self.generate(command),
             command @ (Command::TextAdd(_)
             | Command::TextEdit(_)
+            | Command::TextChangeCase { .. }
+            | Command::TextReplaceAll(_)
+            | Command::TextSmartPunctuation(_)
             | Command::TextToOutlines { .. }
             | Command::TextUngroup { .. }
             | Command::TextFonts { .. }
@@ -2331,6 +2530,317 @@ impl Engine {
             }
         }
         Ok(Effect::ShapesEdited { ids: vec![a] })
+    }
+
+    /// `path.average-and-join`: average two open ends to their midpoint and fuse them.
+    fn average_and_join_paths(
+        &mut self,
+        (a, a_contour, a_end): (u64, usize, Option<PathEnd>),
+        (b, b_contour, b_end): (u64, usize, Option<PathEnd>),
+    ) -> Result<Effect, EngineError> {
+        const NAME: &str = "path.average-and-join";
+        let anchors = |engine: &Self, id: u64| {
+            engine
+                .doc
+                .get_shape(id)
+                .map(|shape| AnchorPath::from_bezpath(&shape.path))
+                .ok_or_else(|| EngineError::Invalid(format!("{NAME}: no shape has id {id}")))
+        };
+        let contour = |path: &AnchorPath, id: u64, c: usize| {
+            path.subpaths.get(c).cloned().ok_or_else(|| {
+                EngineError::Invalid(format!("{NAME}: shape {id} has no contour {c}"))
+            })
+        };
+        let path_a = anchors(self, a)?;
+        if a == b && a_contour == b_contour {
+            let closed = path_edit::average_and_close(contour(&path_a, a, a_contour)?)
+                .map_err(|e| EngineError::Invalid(format!("{NAME}: {e}")))?;
+            return self.edit_anchors(a, NAME, |p| {
+                if let Some(slot) = p.subpaths.get_mut(a_contour) {
+                    *slot = closed;
+                }
+                Ok(())
+            });
+        }
+        let path_b = anchors(self, b)?;
+        let joined = path_edit::average_and_join(
+            contour(&path_a, a, a_contour)?,
+            a_end,
+            contour(&path_b, b, b_contour)?,
+            b_end,
+        )
+        .map_err(|e| EngineError::Invalid(format!("{NAME}: {e}")))?;
+        self.edit_anchors(a, NAME, |p| {
+            if let Some(slot) = p.subpaths.get_mut(a_contour) {
+                *slot = joined;
+            }
+            if a == b {
+                p.subpaths.remove(b_contour);
+            }
+            Ok(())
+        })?;
+        if a != b {
+            let mut rest = path_b;
+            rest.subpaths.remove(b_contour);
+            if rest.subpaths.is_empty() {
+                self.remove_shape_references(b);
+            } else if let Some(shape) = self.doc.get_shape_mut(b) {
+                shape.path = rest.to_bezpath();
+            }
+        }
+        Ok(Effect::ShapesEdited { ids: vec![a] })
+    }
+
+    fn remove_shape_references(&mut self, id: u64) {
+        for layer in &mut self.doc.layers {
+            layer.members.retain(|m| *m != id);
+        }
+        for op in &mut self.doc.operations {
+            op.members.retain(|m| *m != id);
+        }
+        for group in &mut self.doc.groups {
+            group
+                .children
+                .retain(|c| !matches!(c, stencilcraft_doc::GroupChild::Shape(s) if *s == id));
+        }
+        self.doc.groups.retain(|g| !g.children.is_empty());
+        self.doc.shapes.retain(|s| s.id != id);
+    }
+
+    /// `path.clean-up`: drop stray move points and empty contours from the document or `ids`.
+    fn clean_up_paths(&mut self, ids: &[u64]) -> Result<Effect, EngineError> {
+        const NAME: &str = "path.clean-up";
+        let targets: Vec<u64> = if ids.is_empty() {
+            self.doc
+                .shapes()
+                .filter(|s| !s.locked && s.text.is_none())
+                .map(|s| s.id)
+                .collect()
+        } else {
+            let unique = unique_ids(ids, NAME)?;
+            for id in &unique {
+                if self.doc.get_shape(*id).is_none() {
+                    return Err(EngineError::Invalid(format!(
+                        "{NAME}: no shape has id {id}"
+                    )));
+                }
+            }
+            unique
+        };
+        let mut removed = Vec::new();
+        let mut edited = Vec::new();
+        for id in targets {
+            let Some(shape) = self.doc.get_shape(id) else {
+                continue;
+            };
+            if shape.text.is_some() {
+                continue;
+            }
+            let (cleaned, dropped) = path_edit::clean_up_bezpath(&shape.path);
+            if cleaned.elements().is_empty() {
+                removed.push(id);
+            } else if dropped > 0 {
+                if let Some(shape) = self.doc.get_shape_mut(id) {
+                    shape.path = cleaned;
+                }
+                edited.push(id);
+            }
+        }
+        if removed.is_empty() && edited.is_empty() {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: no stray points or empty contours found"
+            )));
+        }
+        for id in &removed {
+            self.remove_shape_references(*id);
+        }
+        if !removed.is_empty() {
+            Ok(Effect::ShapesRemoved { ids: removed })
+        } else {
+            Ok(Effect::ShapesEdited { ids: edited })
+        }
+    }
+
+    /// `path.split-into-grid`: replace each selected shape's bounding box with a `rows × columns`
+    /// grid of rectangle cut shapes.
+    fn split_into_grid(
+        &mut self,
+        ids: &[u64],
+        rows: u32,
+        columns: u32,
+        row_gutter_mm: f64,
+        col_gutter_mm: f64,
+    ) -> Result<Effect, EngineError> {
+        const NAME: &str = "path.split-into-grid";
+        const MAX_DIM: u32 = 100;
+        const MAX_TOTAL_CELLS: usize = 2_000;
+        let ids = unique_ids(ids, NAME)?;
+        if !(1..=MAX_DIM).contains(&rows) || !(1..=MAX_DIM).contains(&columns) {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: rows and columns must be between 1 and {MAX_DIM}"
+            )));
+        }
+        let cells_per_shape = (rows as usize).saturating_mul(columns as usize);
+        if cells_per_shape < 2 {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: grid must have at least 2 cells"
+            )));
+        }
+        if ids.len().saturating_mul(cells_per_shape) > MAX_TOTAL_CELLS {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: grid would create more than {MAX_TOTAL_CELLS} shapes"
+            )));
+        }
+        if !row_gutter_mm.is_finite()
+            || !col_gutter_mm.is_finite()
+            || row_gutter_mm < 0.0
+            || col_gutter_mm < 0.0
+        {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: gutters must be finite and non-negative"
+            )));
+        }
+        let mut plans = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let shape = self
+                .doc
+                .get_shape(*id)
+                .ok_or_else(|| EngineError::Invalid(format!("{NAME}: no shape has id {id}")))?;
+            let bounds = kurbo::Shape::bounding_box(&shape.path);
+            if bounds.width() <= 1e-4 || bounds.height() <= 1e-4 {
+                return Err(EngineError::Invalid(format!(
+                    "{NAME}: shape {id} has zero width or height"
+                )));
+            }
+            let total_col_gutter = col_gutter_mm * f64::from(columns - 1);
+            let total_row_gutter = row_gutter_mm * f64::from(rows - 1);
+            let cell_w = (bounds.width() - total_col_gutter) / f64::from(columns);
+            let cell_h = (bounds.height() - total_row_gutter) / f64::from(rows);
+            if !cell_w.is_finite() || !cell_h.is_finite() || cell_w <= 1e-4 || cell_h <= 1e-4 {
+                return Err(EngineError::Invalid(format!(
+                    "{NAME}: gutters exceed the bounds of shape {id}"
+                )));
+            }
+            let layer_index = self
+                .doc
+                .layers
+                .iter()
+                .position(|l| l.members.contains(id))
+                .unwrap_or(0);
+            let op_ids: Vec<u64> = self
+                .doc
+                .operations
+                .iter()
+                .filter(|op| op.members.contains(id))
+                .map(|op| op.id)
+                .collect();
+            let production = shape.production.clone();
+            plans.push((*id, bounds, cell_w, cell_h, layer_index, op_ids, production));
+        }
+        let mut added = Vec::with_capacity(ids.len() * cells_per_shape);
+        for (old_id, bounds, cell_w, cell_h, layer_index, op_ids, production) in plans {
+            let mut created_for_shape = Vec::with_capacity(cells_per_shape);
+            for r in 0..rows {
+                for c in 0..columns {
+                    let x0 = bounds.x0 + f64::from(c) * (cell_w + col_gutter_mm);
+                    let y0 = bounds.y0 + f64::from(r) * (cell_h + row_gutter_mm);
+                    let mut path = BezPath::new();
+                    path.move_to((x0, y0));
+                    path.line_to((x0 + cell_w, y0));
+                    path.line_to((x0 + cell_w, y0 + cell_h));
+                    path.line_to((x0, y0 + cell_h));
+                    path.close_path();
+                    let new_id = self.doc.push_shape(layer_index, path)?.id;
+                    if let Some(shape) = self.doc.get_shape_mut(new_id) {
+                        shape.production = production.clone();
+                    }
+                    created_for_shape.push(new_id);
+                }
+            }
+            for op_id in op_ids {
+                document::op_add_members(&mut self.doc, op_id, &created_for_shape);
+            }
+            self.remove_shape_references(old_id);
+            added.extend(created_for_shape);
+        }
+        Ok(Effect::ShapesAdded { ids: added })
+    }
+
+    /// `shapes.create-trim-marks`: add eight corner crop lines around the union bounds of `ids`
+    /// (or all visible shapes when `ids` is empty).
+    fn create_trim_marks(
+        &mut self,
+        ids: &[u64],
+        length_mm: f64,
+        offset_mm: f64,
+    ) -> Result<Effect, EngineError> {
+        const NAME: &str = "shapes.create-trim-marks";
+        if !length_mm.is_finite() || !(0.5..=100.0).contains(&length_mm) {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: length_mm must be between 0.5 and 100.0"
+            )));
+        }
+        if !offset_mm.is_finite() || !(0.0..=50.0).contains(&offset_mm) {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: offset_mm must be between 0.0 and 50.0"
+            )));
+        }
+        let target_ids: Vec<u64> = if ids.is_empty() {
+            self.doc
+                .shapes()
+                .filter(|s| !s.hidden)
+                .map(|s| s.id)
+                .collect()
+        } else {
+            unique_ids(ids, NAME)?
+        };
+        let mut union: Option<kurbo::Rect> = None;
+        for id in &target_ids {
+            let shape = self
+                .doc
+                .get_shape(*id)
+                .ok_or_else(|| EngineError::Invalid(format!("{NAME}: no shape has id {id}")))?;
+            let b = kurbo::Shape::bounding_box(&shape.path);
+            if b.width() <= 0.0 && b.height() <= 0.0 {
+                continue;
+            }
+            union = Some(match union {
+                Some(acc) => acc.union(b),
+                None => b,
+            });
+        }
+        let Some(b) = union else {
+            return Err(EngineError::Invalid(format!(
+                "{NAME}: no shapes with bounds to mark"
+            )));
+        };
+        let mut path = BezPath::new();
+        let corners = [
+            (b.x0, b.y0, -1.0, -1.0),
+            (b.x1, b.y0, 1.0, -1.0),
+            (b.x0, b.y1, -1.0, 1.0),
+            (b.x1, b.y1, 1.0, 1.0),
+        ];
+        for (cx, cy, dx, dy) in corners {
+            path.move_to((cx + dx * offset_mm, cy));
+            path.line_to((cx + dx * (offset_mm + length_mm), cy));
+            path.move_to((cx, cy + dy * offset_mm));
+            path.line_to((cx, cy + dy * (offset_mm + length_mm)));
+        }
+        let layer = self
+            .doc
+            .layers
+            .iter()
+            .rposition(|l| l.takes_new_shapes())
+            .unwrap_or(0);
+        let id = self.doc.push_shape(layer, path)?.id;
+        let op_id = document::ensure_operation(
+            &mut self.doc,
+            stencilcraft_doc::OperationKind::Cut,
+            stencilcraft_doc::OperationSettings::default(),
+        );
+        document::op_add_members(&mut self.doc, op_id, &[id]);
+        Ok(Effect::ShapeAdded { id })
     }
 
     fn make_compound(&mut self, ids: &[u64]) -> Result<Effect, EngineError> {
@@ -2674,8 +3184,9 @@ impl Engine {
             image.height_mm / f64::from(image.height_px),
         );
         let (fx, fy) = (f64::from(ox), f64::from(oy));
+        let turn = kurbo::Affine::rotate_about(image.rotation_deg.to_radians(), image.centre());
         let map = |p: kurbo::Point| {
-            kurbo::Point::new(image.x_mm + (p.x + fx) * sx, image.y_mm + (p.y + fy) * sy)
+            turn * kurbo::Point::new(image.x_mm + (p.x + fx) * sx, image.y_mm + (p.y + fy) * sy)
         };
         let kind = document::op_of_style(style)
             .ok_or_else(|| EngineError::Invalid("image.trace: unknown style".to_string()))?;
@@ -2817,8 +3328,9 @@ impl Engine {
             image.height_mm / f64::from(image.height_px.max(1)),
         );
         let (fx, fy) = (f64::from(ox), f64::from(oy));
+        let turn = kurbo::Affine::rotate_about(image.rotation_deg.to_radians(), image.centre());
         let map = |p: kurbo::Point| {
-            kurbo::Point::new(image.x_mm + (p.x + fx) * sx, image.y_mm + (p.y + fy) * sy)
+            turn * kurbo::Point::new(image.x_mm + (p.x + fx) * sx, image.y_mm + (p.y + fy) * sy)
         };
         let mut ids = Vec::new();
         for (colour, mask) in rgb.iter().zip(&masks) {
@@ -2956,6 +3468,13 @@ impl Engine {
                 return Err(EngineError::Invalid(format!("{command}: {error}")));
             }
         }
+        // The result keeps the backmost input's operation (the first id of the
+        // back-to-front stack; `shape.pathfinder` normalizes to paint order first).
+        // Read the style before the session edit: the inputs are gone afterwards.
+        let backmost_kind = ids
+            .first()
+            .copied()
+            .and_then(|id| document::op_of_style(document::style_of_shape(&self.doc, id)));
         self.sync_doc_from_session()?;
         let result_ids: Vec<u64> = self
             .doc
@@ -2965,11 +3484,7 @@ impl Engine {
                     .then_some(shape.id)
             })
             .collect();
-        // The result keeps the backmost input's operation (the first id of the
-        // back-to-front stack; `shape.pathfinder` normalizes to paint order first).
-        if let Some(backmost) = ids.first().copied()
-            && let Some(kind) = document::op_of_style(document::style_of_shape(&self.doc, backmost))
-        {
+        if let Some(kind) = backmost_kind {
             for op in self.doc.operations.iter_mut() {
                 op.members.retain(|m| !result_ids.contains(m));
             }
@@ -3735,6 +4250,11 @@ impl Engine {
             }
             updated.shapes.push(shape);
         }
+        // Any geometry the session removed is gone from the operations too. Without this
+        // the document keeps dangling members, which `validate` rejects, so the next
+        // document command (deleting the operation itself included) fails.
+        updated.prune_members();
+        updated.groups = updated.pruned_groups();
         self.shape_nodes = active_nodes
             .iter()
             .map(|(shape_id, node_id)| (*shape_id, *node_id))
@@ -3785,6 +4305,7 @@ impl Engine {
         HistoryEntry {
             snapshot: self.doc.clone(),
             mappings: MappingSnapshot {
+                instance_id: self.instance_id,
                 shape_nodes: self.shape_nodes.clone(),
                 node_shapes: self.node_shapes.clone(),
                 node_layers: self.node_layers.clone(),
@@ -3797,6 +4318,7 @@ impl Engine {
     }
 
     fn restore_mappings(&mut self, mappings: MappingSnapshot) {
+        self.instance_id = mappings.instance_id;
         self.shape_nodes = mappings.shape_nodes;
         self.node_shapes = mappings.node_shapes;
         self.node_layers = mappings.node_layers;
@@ -3921,6 +4443,12 @@ fn no_image(command: &str, id: u64) -> EngineError {
     EngineError::Invalid(format!("{command}: no image with id {id}"))
 }
 
+/// A clockwise angle in degrees folded into (-180, 180], so a turned image keeps one value.
+fn normalized_deg(deg: f64) -> f64 {
+    let deg = deg.rem_euclid(360.0);
+    if deg > 180.0 { deg - 360.0 } else { deg }
+}
+
 /// Non-empty, duplicate-free shape ids, in the order given.
 fn unique_ids(ids: &[u64], command: &str) -> Result<Vec<u64>, EngineError> {
     if ids.is_empty() || BTreeSet::from_iter(ids.iter().copied()).len() != ids.len() {
@@ -3949,7 +4477,10 @@ fn edit_targets(command: &Command) -> Vec<u64> {
         | Command::PathSetSegment { id, .. }
         | Command::TextUngroup { id, .. } => vec![*id],
         Command::TextEdit(edit) => vec![edit.id],
-        Command::ShapeBoolean { a, b, .. } | Command::PathJoin { a, b, .. } => vec![*a, *b],
+        Command::ShapeBoolean { a, b, .. }
+        | Command::PathJoin { a, b, .. }
+        | Command::PathAverageAndJoin { a, b, .. } => vec![*a, *b],
+        Command::ObjectsRemove { shape_ids, .. } => shape_ids.clone(),
         Command::ShapesRemove { ids }
         | Command::ShapesSetStyle { ids, .. }
         | Command::ShapePathfinder { ids, .. }
@@ -3959,6 +4490,10 @@ fn edit_targets(command: &Command) -> Vec<u64> {
         | Command::ShapesDistribute { ids, .. }
         | Command::ShapesDistributeAnchors { ids, .. }
         | Command::PathSimplify { ids, .. }
+        | Command::PathReverse { ids }
+        | Command::PathAddAnchorPoints { ids }
+        | Command::PathCleanUp { ids }
+        | Command::PathSplitIntoGrid { ids, .. }
         | Command::PathOutlineStroke { ids, .. }
         | Command::ShapesToPath { ids }
         | Command::ShapesMakeCompound { ids }
@@ -3968,7 +4503,10 @@ fn edit_targets(command: &Command) -> Vec<u64> {
         | Command::ShapesKnife { ids, .. }
         | Command::ShapesErase { ids, .. }
         | Command::ShapesSetHidden { ids, .. }
+        | Command::TextChangeCase { ids, .. }
         | Command::TextToOutlines { ids } => ids.clone(),
+        Command::TextReplaceAll(params) => params.ids.clone(),
+        Command::TextSmartPunctuation(params) => params.ids.clone(),
         Command::Production(c) => c.targets(),
         _ => Vec::new(),
     }
@@ -4361,6 +4899,73 @@ mod tests {
             (b.x0 - 1000.0).abs() < 1e-6,
             "one undo puts them back: {b:?}"
         );
+    }
+
+    #[test]
+    fn nesting_moves_placed_images_and_undo_restores_them() {
+        let mut engine = Engine::default();
+        let mut rgba = Vec::new();
+        for _ in 0..16 {
+            rgba.extend_from_slice(&[0, 0, 0, 255]);
+        }
+        let pixels = stencilcraft_raster::RgbaImage::from_raw(4, 4, rgba).unwrap();
+        let png = stencilcraft_raster::encode_png_base64(&pixels).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..2 {
+            let effect = engine
+                .run(Command::ImagePlace {
+                    image: stencilcraft_doc::RasterImage {
+                        id: 0,
+                        name: format!("block-{i}.png"),
+                        x_mm: 0.0,
+                        y_mm: 0.0,
+                        width_mm: 40.0,
+                        height_mm: 40.0,
+                        rotation_deg: 0.0,
+                        width_px: 4,
+                        height_px: 4,
+                        png_base64: png.clone().into(),
+                        original_png_base64: None,
+                    },
+                })
+                .unwrap();
+            let Effect::ImageAdded { id } = effect else {
+                panic!("expected ImageAdded, got {effect:?}");
+            };
+            ids.push(id);
+        }
+        let effect = engine
+            .run(Command::ShapesNest {
+                ids: ids.clone(),
+                spacing_mm: 2.0,
+                rotation_step_deg: 0.0,
+                algorithm: NestAlgorithm::Voxel,
+                voxel_mm: 1.0,
+            })
+            .unwrap();
+        let Effect::ShapesNested {
+            ids: moved,
+            algorithm,
+        } = effect
+        else {
+            panic!("expected ShapesNested");
+        };
+        assert_eq!(algorithm, NestAlgorithm::Voxel);
+        assert_eq!(moved.len(), 2);
+        let placed: Vec<&stencilcraft_doc::RasterImage> = ids
+            .iter()
+            .map(|id| engine.doc.get_image(*id).unwrap())
+            .collect();
+        let apart = placed[0].x_mm + placed[0].width_mm <= placed[1].x_mm + 1e-6
+            || placed[1].x_mm + placed[1].width_mm <= placed[0].x_mm + 1e-6
+            || placed[0].y_mm + placed[0].height_mm <= placed[1].y_mm + 1e-6
+            || placed[1].y_mm + placed[1].height_mm <= placed[0].y_mm + 1e-6;
+        assert!(apart, "the two images still overlap: {placed:?}");
+        assert!(engine.undo());
+        for id in &ids {
+            let image = engine.doc.get_image(*id).unwrap();
+            assert_eq!((image.x_mm, image.y_mm), (0.0, 0.0), "undo puts it back");
+        }
     }
 
     #[test]
@@ -6313,6 +6918,59 @@ mod tests {
     }
 
     #[test]
+    fn removing_shapes_and_images_together_is_one_undo_step() {
+        let pixels = craft_raster_codecs::common::Pixels::from_fn(8, 8, |_, _| {
+            craft_raster_codecs::common::Pixel([0, 0, 0, 255])
+        });
+        let mut engine = Engine::default();
+        let mut ids = Vec::new();
+        for x in [0.0, 20.0] {
+            let mut image = stencilcraft_raster::place(&pixels, "p", 254.0).unwrap();
+            image.x_mm = x;
+            let Effect::ImageAdded { id } = engine.run(Command::ImagePlace { image }).unwrap()
+            else {
+                panic!("expected ImageAdded");
+            };
+            ids.push(id);
+        }
+        let Effect::ShapeAdded { id: shape } = engine
+            .run(Command::ShapeAddRect {
+                x: 50.0,
+                y: 5.0,
+                width: 10.0,
+                height: 10.0,
+            })
+            .unwrap()
+        else {
+            panic!("expected ShapeAdded");
+        };
+        engine
+            .run(Command::ObjectsRemove {
+                shape_ids: vec![shape],
+                image_ids: ids.clone(),
+            })
+            .unwrap();
+        assert!(engine.doc.images.is_empty());
+        assert_eq!(engine.doc.shape_count(), 0);
+        assert!(engine.undo());
+        assert_eq!(
+            engine.doc.images.len(),
+            2,
+            "one undo brings both images back"
+        );
+        assert_eq!(engine.doc.shape_count(), 1, "and the shape");
+        assert!(
+            engine
+                .run(Command::ObjectsRemove {
+                    shape_ids: vec![],
+                    image_ids: vec![9999],
+                })
+                .is_err()
+        );
+        assert_eq!(engine.doc.images.len(), 2, "a bad id removes nothing");
+    }
+
+    #[test]
     fn image_place_trace_detach_and_undo() {
         // A 20×20 px image at 10 px/mm with a dark 10 px square in the middle.
         let pixels = craft_raster_codecs::common::Pixels::from_fn(20, 20, |x, y| {
@@ -6371,12 +7029,37 @@ mod tests {
                     x: 0.0,
                     y: 0.0,
                     width: -1.0,
-                    height: 1.0
+                    height: 1.0,
+                    rotation_deg: None
                 })
                 .is_err()
         );
+        engine
+            .run(Command::Document(
+                crate::document::DocumentCommand::OperationCreate {
+                    name: "Photo".to_string(),
+                    kind: stencilcraft_doc::OperationKind::Engrave,
+                    settings: stencilcraft_doc::OperationSettings {
+                        strategy: Some(stencilcraft_doc::Strategy::Raster),
+                        ..Default::default()
+                    },
+                    color: None,
+                    icon: None,
+                    members: vec![id],
+                },
+            ))
+            .unwrap();
         engine.run(Command::ImageRemove { id }).unwrap();
         assert!(engine.doc.images.is_empty());
+        assert!(
+            engine
+                .doc
+                .operations
+                .iter()
+                .all(|op| op.members.iter().all(|member| *member != id)),
+            "removing the image drops it from the raster operation"
+        );
+        engine.doc.validate().expect("the document stays valid");
     }
 
     #[test]
@@ -6905,5 +7588,296 @@ mod tests {
                 })
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn path_reverse_flips_open_endpoints_and_closed_winding_with_undo() {
+        use kurbo::Shape as _;
+
+        let mut engine = Engine::default();
+        let mut open = BezPath::new();
+        open.move_to((0.0, 0.0));
+        open.line_to((10.0, 0.0));
+        open.line_to((20.0, 5.0));
+        let Effect::ShapeAdded { id: open_id } = engine
+            .run(Command::ShapeAddPath {
+                path: open,
+                style: CutStyle::Cut,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let Effect::ShapeAdded { id: rect_id } = engine
+            .run(Command::ShapeAddRect {
+                x: 0.0,
+                y: 0.0,
+                width: 20.0,
+                height: 10.0,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+
+        let area_before = engine.doc.get_shape(rect_id).unwrap().path.area();
+        let cmd: Command = serde_json::from_value(json!({
+            "command": "path.reverse",
+            "params": { "ids": [open_id, rect_id] }
+        }))
+        .unwrap();
+        engine.run(cmd).unwrap();
+
+        let open_after = &engine.doc.get_shape(open_id).unwrap().path;
+        assert_eq!(
+            open_after.elements().first(),
+            Some(&kurbo::PathEl::MoveTo(kurbo::Point::new(20.0, 5.0)))
+        );
+        let area_after = engine.doc.get_shape(rect_id).unwrap().path.area();
+        assert!(
+            (area_after + area_before).abs() < 1e-6 && area_before.abs() > 1.0,
+            "closed contour winding flips: {area_before} -> {area_after}"
+        );
+
+        assert!(engine.undo());
+        assert_eq!(
+            engine
+                .doc
+                .get_shape(open_id)
+                .unwrap()
+                .path
+                .elements()
+                .first(),
+            Some(&kurbo::PathEl::MoveTo(kurbo::Point::new(0.0, 0.0)))
+        );
+        assert!((engine.doc.get_shape(rect_id).unwrap().path.area() - area_before).abs() < 1e-6);
+
+        // Locked shapes are refused.
+        engine
+            .run(Command::ShapesSetLocked {
+                ids: vec![open_id],
+                locked: true,
+            })
+            .unwrap();
+        assert!(
+            engine
+                .run(Command::PathReverse { ids: vec![open_id] })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn path_add_anchor_points_doubles_nodes_and_preserves_area_with_undo() {
+        use kurbo::Shape as _;
+
+        let mut engine = Engine::default();
+        let Effect::ShapeAdded { id } = engine
+            .run(Command::ShapeAddRect {
+                x: 0.0,
+                y: 0.0,
+                width: 20.0,
+                height: 10.0,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let Effect::NodeCount(before) = engine
+            .run(Command::QueryNodeCount { ids: vec![id] })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let area_before = engine.doc.get_shape(id).unwrap().path.area().abs();
+
+        let cmd: Command = serde_json::from_value(json!({
+            "command": "path.add-anchor-points",
+            "params": { "ids": [id] }
+        }))
+        .unwrap();
+        engine.run(cmd).unwrap();
+
+        let Effect::NodeCount(after) = engine
+            .run(Command::QueryNodeCount { ids: vec![id] })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let area_after = engine.doc.get_shape(id).unwrap().path.area().abs();
+        assert_eq!(after.nodes, before.nodes * 2);
+        assert!((area_after - area_before).abs() < 1e-6);
+
+        assert!(engine.undo());
+        let Effect::NodeCount(undone) = engine
+            .run(Command::QueryNodeCount { ids: vec![id] })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(undone.nodes, before.nodes);
+    }
+
+    #[test]
+    fn path_average_and_join_fuses_endpoints_at_midpoint_and_clean_up_removes_strays() {
+        let mut engine = Engine::default();
+        let mut p1 = BezPath::new();
+        p1.move_to((0.0, 0.0));
+        p1.line_to((10.0, 0.0));
+        let mut p2 = BezPath::new();
+        p2.move_to((14.0, 4.0));
+        p2.line_to((20.0, 10.0));
+        let Effect::ShapeAdded { id: a } = engine
+            .run(Command::ShapeAddPath {
+                path: p1,
+                style: CutStyle::Cut,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let Effect::ShapeAdded { id: b } = engine
+            .run(Command::ShapeAddPath {
+                path: p2,
+                style: CutStyle::Cut,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let cmd: Command = serde_json::from_value(json!({
+            "command": "path.average-and-join",
+            "params": { "a": a, "b": b }
+        }))
+        .unwrap();
+        engine.run(cmd).unwrap();
+        assert!(engine.doc.get_shape(b).is_none());
+        let joined = AnchorPath::from_bezpath(&engine.doc.get_shape(a).unwrap().path);
+        assert_eq!(joined.subpaths.len(), 1);
+        assert_eq!(joined.subpaths[0].anchors.len(), 3);
+        // Midpoint of (10, 0) and (14, 4) is (12, 2).
+        assert!((joined.subpaths[0].anchors[1].p - kurbo::Point::new(12.0, 2.0)).hypot() < 1e-6);
+
+        // Average & Close one 3-node open contour.
+        engine
+            .run(Command::PathAverageAndJoin {
+                a,
+                a_contour: 0,
+                b: a,
+                b_contour: 0,
+                a_end: None,
+                b_end: None,
+            })
+            .unwrap();
+        let closed = AnchorPath::from_bezpath(&engine.doc.get_shape(a).unwrap().path);
+        assert!(closed.subpaths[0].closed);
+        assert_eq!(closed.subpaths[0].anchors.len(), 2);
+
+        assert!(engine.undo());
+        assert!(engine.undo());
+        assert!(engine.doc.get_shape(b).is_some());
+
+        // Clean Up removes stray move-only shapes and stray contours inside compound paths.
+        let mut stray = BezPath::new();
+        stray.move_to((50.0, 50.0));
+        let Effect::ShapeAdded { id: stray_id } = engine
+            .run(Command::ShapeAddPath {
+                path: stray,
+                style: CutStyle::Cut,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        let mut mixed = BezPath::new();
+        mixed.move_to((1.0, 1.0));
+        mixed.line_to((5.0, 1.0));
+        mixed.move_to((9.0, 9.0));
+        let Effect::ShapeAdded { id: mixed_id } = engine
+            .run(Command::ShapeAddPath {
+                path: mixed,
+                style: CutStyle::Cut,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+
+        let clean: Command = serde_json::from_value(json!({
+            "command": "path.clean-up",
+            "params": {}
+        }))
+        .unwrap();
+        engine.run(clean).unwrap();
+        assert!(engine.doc.get_shape(stray_id).is_none());
+        let cleaned = &engine.doc.get_shape(mixed_id).unwrap().path;
+        assert_eq!(cleaned.elements().len(), 2);
+        // Second clean-up finds nothing left.
+        assert!(
+            engine
+                .run(Command::PathCleanUp { ids: Vec::new() })
+                .is_err()
+        );
+        assert!(engine.undo());
+        assert!(engine.doc.get_shape(stray_id).is_some());
+    }
+
+    #[test]
+    fn create_trim_marks_and_split_into_grid_work_and_undo() {
+        let mut engine = Engine::default();
+        let Effect::ShapeAdded { id } = engine
+            .run(Command::ShapeAddRect {
+                x: 20.0,
+                y: 30.0,
+                width: 40.0,
+                height: 20.0,
+            })
+            .unwrap()
+        else {
+            panic!();
+        };
+
+        let trim: Command = serde_json::from_value(serde_json::json!({
+            "command": "shapes.create-trim-marks",
+            "params": { "ids": [id], "length_mm": 5.0, "offset_mm": 2.0 }
+        }))
+        .unwrap();
+        let Effect::ShapeAdded { id: mark_id } = engine.run(trim).unwrap() else {
+            panic!();
+        };
+        let marks_bounds = kurbo::Shape::bounding_box(&engine.doc.get_shape(mark_id).unwrap().path);
+        assert!((marks_bounds.x0 - 13.0).abs() < 1e-6);
+        assert!((marks_bounds.x1 - 67.0).abs() < 1e-6);
+        assert!((marks_bounds.y0 - 23.0).abs() < 1e-6);
+        assert!((marks_bounds.y1 - 57.0).abs() < 1e-6);
+        assert!(engine.undo());
+        assert!(engine.doc.get_shape(mark_id).is_none());
+
+        let split: Command = serde_json::from_value(serde_json::json!({
+            "command": "path.split-into-grid",
+            "params": { "ids": [id], "rows": 2, "columns": 2, "row_gutter_mm": 2.0, "col_gutter_mm": 2.0 }
+        }))
+        .unwrap();
+        let Effect::ShapesAdded { ids: cells } = engine.run(split).unwrap() else {
+            panic!();
+        };
+        assert_eq!(cells.len(), 4);
+        assert!(engine.doc.get_shape(id).is_none());
+        let first_cell = kurbo::Shape::bounding_box(&engine.doc.get_shape(cells[0]).unwrap().path);
+        assert!((first_cell.width() - 19.0).abs() < 1e-6);
+        assert!((first_cell.height() - 9.0).abs() < 1e-6);
+        assert!(
+            engine
+                .run(Command::PathSplitIntoGrid {
+                    ids: vec![cells[0]],
+                    rows: 2,
+                    columns: 2,
+                    row_gutter_mm: 50.0,
+                    col_gutter_mm: 50.0,
+                })
+                .is_err()
+        );
+        assert!(engine.undo());
+        assert!(engine.doc.get_shape(id).is_some());
+        assert!(engine.doc.get_shape(cells[0]).is_none());
     }
 }

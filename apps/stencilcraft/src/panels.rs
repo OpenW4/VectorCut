@@ -11,6 +11,7 @@ use craft_ui::buttons::{Button, IconButton};
 use craft_ui::choice::{Checkbox, Segmented};
 use craft_ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft_ui::display::{Divider, Shade, Text};
+use craft_ui::layout_components::Row;
 use craft_ui::sections::{Panel, Section};
 use craft_ui::text::NumberField;
 use eframe::egui;
@@ -23,6 +24,17 @@ use stencilcraft_geom::BezPath;
 use stencilcraft_kerf::JoinStyle;
 
 use crate::{AlignCommand, StencilApp, align_command};
+
+/// A read-only data colour, without a focusable colour picker.
+pub(crate) fn colour_sample(ui: &mut egui::Ui, colour: egui::Color32) {
+    let face = craft_ui::choice::SwatchFace::new(craft_theme::Srgba::from(colour));
+    craft_ui::display::Picture::painter(
+        stencilcraft_raster::hex([colour.r(), colour.g(), colour.b()]),
+        craft_ui::list::ThumbAspect::SQUARE,
+        move |cx, rect| face.paint(cx, rect),
+    )
+    .show(ui);
+}
 
 /// A side as the user sees it on the canvas. The canvas draws document y downwards while the
 /// engine's sides are y-up (`above` = larger y), so screen Above is the engine's `below`.
@@ -80,8 +92,13 @@ pub enum EditAction {
     /// Silhouette's Rotate One/Two/Three/Five Copies: `n` copies over half a turn.
     RotatePreset(u32),
     Lock,
+    LockAbove,
+    LockOtherLayers,
     UnlockAll,
     Hide,
+    HideAbove,
+    HideOtherLayers,
+    HideUnselected,
     ShowAll,
     ToPath,
     MakeCompound,
@@ -90,8 +107,16 @@ pub enum EditAction {
     DetachLines,
     /// With the Point Editing panel's tolerance.
     Simplify,
+    /// Reverse the contour direction of selected paths.
+    ReversePath,
+    /// Insert a midpoint anchor on every segment of selected paths.
+    AddAnchorPoints,
     /// Join the first two selected shapes' open ends.
     Join,
+    /// Average the endpoints of two open paths (or both ends of one open path) and join them.
+    AverageAndJoin,
+    /// Remove stray points and empty contours.
+    CleanUp,
     /// Average the selected nodes.
     Average(NodeAxis),
     MergeNodes,
@@ -479,7 +504,7 @@ pub(crate) fn align_bar(
         ),
     ];
     let mut picked = None;
-    ui.horizontal_wrapped(|ui| {
+    Row::new().wrap(true).show(ui, |ui, _| {
         for (i, (action, icon, label)) in BUTTONS.into_iter().enumerate() {
             if i == 4 {
                 Divider::vertical().show(ui);
@@ -552,8 +577,8 @@ pub(crate) fn len(mm: f64) -> String {
     stencilcraft_ui_egui::length_unit().format(mm, 0)
 }
 
-pub(crate) fn labelled(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
+pub(crate) fn labelled(ui: &mut egui::Ui, label: &str, mut add: impl FnMut(&mut egui::Ui)) {
+    Row::new().show(ui, |ui, _| {
         let _ = Text::new(label.to_owned()).role(TypeRole::Label).show(ui);
         add(ui);
     });
@@ -672,6 +697,126 @@ impl StencilApp {
                 self.run_command(Command::ShapesSetLocked { ids, locked: true });
                 self.retain_valid_selection();
             }
+            EditAction::LockAbove | EditAction::HideAbove => {
+                let lock = action == EditAction::LockAbove;
+                let order: Vec<u64> = self
+                    .engine
+                    .doc
+                    .layers
+                    .iter()
+                    .filter(|l| l.visible && !l.locked)
+                    .flat_map(|l| l.members.iter().copied())
+                    .filter(|id| {
+                        self.engine
+                            .doc
+                            .get_shape(*id)
+                            .is_some_and(stencilcraft_ui_egui::is_selectable)
+                    })
+                    .collect();
+                let Some(top) = order
+                    .iter()
+                    .rposition(|id| self.selected_shapes.contains(id))
+                else {
+                    return;
+                };
+                let above = order.get(top + 1..).unwrap_or_default().to_vec();
+                if above.is_empty() {
+                    self.status = "no artwork above the selection".to_string();
+                    return;
+                }
+                let command = if lock {
+                    Command::ShapesSetLocked {
+                        ids: above,
+                        locked: true,
+                    }
+                } else {
+                    Command::ShapesSetHidden {
+                        ids: above,
+                        hidden: true,
+                    }
+                };
+                self.run_adding(
+                    command,
+                    false,
+                    if lock {
+                        "locked artwork above"
+                    } else {
+                        "hidden artwork above"
+                    },
+                );
+                self.retain_valid_selection();
+            }
+            EditAction::LockOtherLayers | EditAction::HideOtherLayers => {
+                let lock = action == EditAction::LockOtherLayers;
+                let selected_layers: std::collections::BTreeSet<usize> = self
+                    .engine
+                    .doc
+                    .layers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, layer)| {
+                        layer
+                            .members
+                            .iter()
+                            .any(|id| self.selected_shapes.contains(id))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if selected_layers.is_empty() {
+                    return;
+                }
+                let indices: Vec<usize> = (0..self.engine.doc.layers.len())
+                    .filter(|i| !selected_layers.contains(i))
+                    .collect();
+                for index in indices {
+                    if lock {
+                        if self.engine.doc.layers.get(index).is_some_and(|l| !l.locked) {
+                            self.run_command(Command::Document(
+                                stencilcraft_engine::document::DocumentCommand::LayerSetLocked {
+                                    index,
+                                    locked: true,
+                                },
+                            ));
+                        }
+                    } else if self.engine.doc.layers.get(index).is_some_and(|l| l.visible) {
+                        self.run_command(Command::LayerSetVisible {
+                            index,
+                            visible: false,
+                        });
+                    }
+                }
+                self.retain_valid_selection();
+            }
+            EditAction::HideUnselected => {
+                let unselected: Vec<u64> = self
+                    .engine
+                    .doc
+                    .layers
+                    .iter()
+                    .filter(|l| l.visible && !l.locked)
+                    .flat_map(|l| l.members.iter().copied())
+                    .filter(|id| {
+                        !self.selected_shapes.contains(id)
+                            && self
+                                .engine
+                                .doc
+                                .get_shape(*id)
+                                .is_some_and(stencilcraft_ui_egui::is_selectable)
+                    })
+                    .collect();
+                if unselected.is_empty() {
+                    self.status = "no unselected artwork to hide".to_string();
+                    return;
+                }
+                self.run_adding(
+                    Command::ShapesSetHidden {
+                        ids: unselected,
+                        hidden: true,
+                    },
+                    false,
+                    "hidden unselected artwork",
+                );
+            }
             EditAction::UnlockAll | EditAction::ShowAll => {
                 let lock = action == EditAction::UnlockAll;
                 let flagged: Vec<u64> = self
@@ -731,6 +876,14 @@ impl StencilApp {
                 true,
                 "simplified",
             ),
+            EditAction::ReversePath => {
+                self.run_adding(Command::PathReverse { ids }, true, "path reversed")
+            }
+            EditAction::AddAnchorPoints => self.run_adding(
+                Command::PathAddAnchorPoints { ids },
+                true,
+                "anchor points added",
+            ),
             EditAction::OutlineStroke => self.run_adding(
                 Command::PathOutlineStroke {
                     ids,
@@ -761,6 +914,68 @@ impl StencilApp {
                     true,
                     "joined",
                 );
+            }
+            EditAction::AverageAndJoin => {
+                let (Some(&a), Some(&b)) = (ids.first(), ids.get(1).or(ids.first())) else {
+                    self.status = "select one or two open paths to average and join".to_string();
+                    return;
+                };
+                let (a_contour, b_contour) = if a == b {
+                    let open_contours: Vec<usize> = self
+                        .engine
+                        .doc
+                        .get_shape(a)
+                        .map(|s| {
+                            let mut contours = Vec::new();
+                            let mut idx = 0usize;
+                            let mut closed = false;
+                            let mut started = false;
+                            for el in s.path.elements() {
+                                match el {
+                                    kurbo::PathEl::MoveTo(_) => {
+                                        if started {
+                                            if !closed {
+                                                contours.push(idx);
+                                            }
+                                            idx += 1;
+                                        }
+                                        started = true;
+                                        closed = false;
+                                    }
+                                    kurbo::PathEl::ClosePath => closed = true,
+                                    _ => {}
+                                }
+                            }
+                            if started && !closed {
+                                contours.push(idx);
+                            }
+                            contours
+                        })
+                        .unwrap_or_default();
+                    match open_contours.as_slice() {
+                        [c0, c1, ..] => (*c0, *c1),
+                        [c0] => (*c0, *c0),
+                        [] => (0, 0),
+                    }
+                } else {
+                    (0, 0)
+                };
+                self.run_adding(
+                    Command::PathAverageAndJoin {
+                        a,
+                        a_contour,
+                        b,
+                        b_contour,
+                        a_end: None,
+                        b_end: None,
+                    },
+                    true,
+                    "averaged and joined",
+                );
+            }
+            EditAction::CleanUp => {
+                self.run_command(Command::PathCleanUp { ids });
+                self.retain_valid_selection();
             }
             EditAction::Close => {
                 let Some(id) = self.node_shape() else { return };
@@ -883,7 +1098,7 @@ impl StencilApp {
                     ("rep-mirror", "Mirror", true),
                 ] {
                     let _ = Section::new(title).id_salt(id).show(ui, |ui, _| {
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             for side in ScreenSide::ALL {
                                 let label = format!("{title} {}", side.label());
                                 let b = Button::new(side.label())
@@ -921,7 +1136,7 @@ impl StencilApp {
                                 &numbers,
                             );
                         });
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             if button(ui, "Row", any) {
                                 action = Some(EditAction::Array(DistributionAxis::Horizontal));
                             }
@@ -953,7 +1168,7 @@ impl StencilApp {
                                 &numbers,
                             );
                         });
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             for n in [2.0, 4.0, 6.0, 8.0] {
                                 if button(ui, &format!("{n:.0}"), any) {
                                     state.rotate_count = n;
@@ -1094,7 +1309,7 @@ impl StencilApp {
                 if let Some(error) = &error {
                     let _ = Text::new(error.clone()).shade(Shade::Muted).show(ui);
                 }
-                ui.horizontal(|ui| {
+                Row::new().show(ui, |ui, _| {
                     cancel = Button::new("Cancel")
                         .size(ControlSize::Sm)
                         .enabled(draft.armed)
@@ -1121,15 +1336,19 @@ impl StencilApp {
         }
         if cancel {
             self.panels.offset.armed = false;
+            self.panels.offset_preview = None;
         }
         if apply {
             let command = self.panels.offset.command(self.selected_shapes.clone());
             self.run_adding(command, false, "offset added");
             self.panels.offset.armed = false;
+            self.panels.offset_preview = None;
         }
         self.panels.offset_preview_shown = self.panels.offset.armed && any;
         if self.panels.offset_preview_shown {
             self.refresh_offset_preview();
+        } else {
+            self.panels.offset_preview = None;
         }
     }
 
@@ -1145,7 +1364,7 @@ impl StencilApp {
                 let _ = Section::new("Combine")
                     .id_salt("modify-weld")
                     .show(ui, |ui, _| {
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             for (label, o) in [
                                 ("Weld", BooleanOperation::Union),
                                 ("Subtract", BooleanOperation::Difference),
@@ -1164,7 +1383,7 @@ impl StencilApp {
                 let _ = Section::new("Pathfinder")
                     .id_salt("modify-pathfinder")
                     .show(ui, |ui, _| {
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             for (label, o) in [
                                 ("Trim", BooleanOperation::Trim),
                                 ("Merge", BooleanOperation::Merge),
@@ -1180,7 +1399,7 @@ impl StencilApp {
                 let _ = Section::new("Compound paths")
                     .id_salt("modify-compound")
                     .show(ui, |ui, _| {
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             for (label, a, enabled) in [
                                 ("Make Compound", EditAction::MakeCompound, count >= 2),
                                 ("Release Compound", EditAction::ReleaseCompound, count >= 1),
@@ -1270,7 +1489,7 @@ impl StencilApp {
                 let _ = Section::new("Nodes")
                     .id_salt("points-nodes")
                     .show(ui, |ui, _| {
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             for (label, a, enabled) in [
                                 ("Delete", EditAction::DeleteNodes, nodes),
                                 ("Break", EditAction::Break, nodes),
@@ -1288,7 +1507,7 @@ impl StencilApp {
                 let _ = Section::new("Segments")
                     .id_salt("points-segments")
                     .show(ui, |ui, _| {
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             for (label, a, enabled) in [
                                 ("Make Flat", EditAction::Segment(SegmentType::Line), segment),
                                 (
@@ -1319,7 +1538,7 @@ impl StencilApp {
                                 &numbers,
                             );
                         });
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             if button(ui, "Simplify", !ids.is_empty()) {
                                 action = Some(EditAction::Simplify);
                             }
@@ -1377,7 +1596,7 @@ impl StencilApp {
                                 &numbers,
                             );
                         });
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             for (label, axis) in [
                                 ("Space Horizontally", DistributionAxis::Horizontal),
                                 ("Space Vertically", DistributionAxis::Vertical),
@@ -1428,7 +1647,7 @@ impl StencilApp {
                                 &numbers,
                             );
                         });
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             for deg in [-90.0, -45.0, 45.0, 90.0, 180.0] {
                                 if button(ui, &format!("{deg:+.0}°"), any) {
                                     command = Some(transform(0.0, 0.0, 1.0, 1.0, deg));
@@ -1442,7 +1661,7 @@ impl StencilApp {
                 let _ = Section::new("Scale")
                     .id_salt("transform-scale")
                     .show(ui, |ui, _| {
-                        ui.horizontal(|ui| {
+                        Row::new().show(ui, |ui, _| {
                             let [mut w, mut h] = state.scale_pct;
                             let wc = number(
                                 ui,
@@ -1476,7 +1695,7 @@ impl StencilApp {
                             }
                             state.scale_pct = [w, h];
                         });
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             for pct in [33.0, 50.0, 100.0, 200.0, 300.0] {
                                 if button(ui, &format!("{pct:.0}%"), any) {
                                     command =
@@ -1503,7 +1722,7 @@ impl StencilApp {
                                 &numbers,
                             );
                         });
-                        ui.horizontal_wrapped(|ui| {
+                        Row::new().wrap(true).show(ui, |ui, _| {
                             for (label, axis) in [
                                 ("Shear Horizontally", DistributionAxis::Horizontal),
                                 ("Shear Vertically", DistributionAxis::Vertical),
@@ -1523,7 +1742,7 @@ impl StencilApp {
                 let _ = Section::new("Move by")
                     .id_salt("transform-move")
                     .show(ui, |ui, _| {
-                        ui.horizontal(|ui| {
+                        Row::new().show(ui, |ui, _| {
                             let [mut dx, mut dy] = state.move_mm;
                             let _ = Text::new("X").role(TypeRole::Label).show(ui);
                             number(

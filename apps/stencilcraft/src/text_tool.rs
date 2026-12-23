@@ -10,6 +10,7 @@ use craft_theme::TypeRole;
 use craft_ui::choice::{Checkbox, Segmented};
 use craft_ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft_ui::display::Text;
+use craft_ui::layout_components::Row;
 use craft_ui::pickers::Select;
 use craft_ui::sections::{Panel, Section};
 use craft_ui::text::TextField;
@@ -123,6 +124,41 @@ fn line_start(text: &str, at: usize) -> usize {
     text.get(..at)
         .and_then(|head| head.rfind('\n'))
         .map_or(0, |i| i + 1)
+}
+
+/// The caret position one line above `at`, preserving the character column when possible.
+fn line_up(text: &str, at: usize) -> usize {
+    let start = line_start(text, at);
+    if start == 0 {
+        return 0;
+    }
+    let col = text.get(start..at).map_or(0, |s| s.chars().count());
+    let prev_end = start.saturating_sub(1);
+    let prev_start = line_start(text, prev_end);
+    advance_chars(text, prev_start, prev_end, col)
+}
+
+/// The caret position one line below `at`, preserving the character column when possible.
+fn line_down(text: &str, at: usize) -> usize {
+    let start = line_start(text, at);
+    let end = line_end(text, at);
+    if end >= text.len() {
+        return text.len();
+    }
+    let col = text.get(start..at).map_or(0, |s| s.chars().count());
+    let next_start = end.saturating_add(1).min(text.len());
+    let next_end = line_end(text, next_start);
+    advance_chars(text, next_start, next_end, col)
+}
+
+fn advance_chars(text: &str, from: usize, to: usize, count: usize) -> usize {
+    let Some(slice) = text.get(from..to) else {
+        return from;
+    };
+    slice
+        .char_indices()
+        .nth(count)
+        .map_or(to, |(offset, _)| from.saturating_add(offset))
 }
 
 /// The end of the line holding `at` (before its newline).
@@ -423,6 +459,35 @@ impl StencilApp {
         self.set_session_text(text, from);
     }
 
+    /// Paste plain text into the active canvas text session.
+    pub(crate) fn text_paste(&mut self, text: &str) {
+        self.text_insert(&pasted(text));
+    }
+
+    pub(crate) fn move_text_caret_left(&mut self) {
+        self.move_caret(prev_boundary);
+    }
+
+    pub(crate) fn move_text_caret_right(&mut self) {
+        self.move_caret(next_boundary);
+    }
+
+    pub(crate) fn move_text_caret_up(&mut self) {
+        self.move_caret(line_up);
+    }
+
+    pub(crate) fn move_text_caret_down(&mut self) {
+        self.move_caret(line_down);
+    }
+
+    pub(crate) fn move_text_caret_home(&mut self) {
+        self.move_caret(line_start);
+    }
+
+    pub(crate) fn move_text_caret_end(&mut self) {
+        self.move_caret(line_end);
+    }
+
     fn move_caret(&mut self, to: impl FnOnce(&str, usize) -> usize) {
         let text = self.session_text();
         if let Some(session) = self.text_session.as_mut() {
@@ -432,8 +497,18 @@ impl StencilApp {
     }
 
     /// Undo or redo while typing: the caret stays in the text; undoing its first letter ends
-    /// the shape but keeps typing at the same place.
-    fn text_session_history(&mut self, redo: bool) {
+    /// the shape but keeps typing at the same place, and redoing re-attaches to the restored shape.
+    pub(crate) fn text_session_history(&mut self, redo: bool) {
+        let before_ids: Vec<u64> = if redo
+            && self
+                .text_session
+                .as_ref()
+                .is_some_and(|session| session.id.is_none())
+        {
+            self.engine.doc.shapes().map(|shape| shape.id).collect()
+        } else {
+            Vec::new()
+        };
         let done = if redo {
             self.engine.redo()
         } else {
@@ -441,6 +516,31 @@ impl StencilApp {
         };
         if !done {
             return;
+        }
+        if redo && self.text_session.as_ref().is_some_and(|s| s.id.is_none()) {
+            let anchor = self.text_session.as_ref().map(|s| s.anchor);
+            let restored = self
+                .engine
+                .doc
+                .shapes()
+                .filter(|shape| shape.text.is_some() && !before_ids.contains(&shape.id))
+                .find(|shape| {
+                    anchor.is_none_or(|a| {
+                        shape.text.as_ref().is_some_and(|spec| {
+                            (spec.x - a.x).abs() < 1e-3 && (spec.y - a.y).abs() < 1e-3
+                        })
+                    })
+                })
+                .or_else(|| {
+                    self.engine
+                        .doc
+                        .shapes()
+                        .find(|shape| shape.text.is_some() && !before_ids.contains(&shape.id))
+                })
+                .map(|shape| shape.id);
+            if let (Some(id), Some(s)) = (restored, self.text_session.as_mut()) {
+                s.id = Some(id);
+            }
         }
         let gone = self
             .text_session
@@ -461,53 +561,33 @@ impl StencilApp {
     /// Home/End, Enter and paste edit it, Esc ends it, Cmd+Z/Cmd+Shift+Z undo and redo.
     /// Plain keys never reach the tool shortcuts. Returns whether a key was used.
     pub fn handle_text_session_keys(&mut self, ctx: &egui::Context) -> bool {
-        if self.text_session.is_none() || ctx.text_edit_focused() {
+        if self.text_session.is_none() || crate::framework::editing_text(ctx) {
             return false;
         }
-        let taken: Vec<egui::Event> = ctx.input_mut(|input| {
-            let mut taken = Vec::new();
-            input.events.retain(|event| {
-                let take = match event {
-                    egui::Event::Text(_)
-                    | egui::Event::Paste(_)
-                    | egui::Event::Copy
-                    | egui::Event::Cut => true,
-                    egui::Event::Key { key, modifiers, .. } => {
-                        !modifiers.command || matches!(key, egui::Key::Z | egui::Key::Y)
-                    }
-                    _ => false,
-                };
-                if take {
-                    taken.push(event.clone());
-                }
-                !take
-            });
-            taken
-        });
+        use crate::framework::CanvasText;
+        use craft_keymap::Key;
+        let taken = crate::framework::canvas_text(ctx);
         let used = !taken.is_empty();
         for event in taken {
             if self.text_session.is_none() {
                 break;
             }
             match event {
-                egui::Event::Text(s) => self.text_insert(&typed(&s)),
-                egui::Event::Paste(s) => self.text_insert(&pasted(&s)),
-                egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } => match key {
-                    egui::Key::Z if modifiers.command => self.text_session_history(modifiers.shift),
-                    egui::Key::Y if modifiers.command => self.text_session_history(true),
-                    egui::Key::Backspace => self.text_erase(false),
-                    egui::Key::Delete => self.text_erase(true),
-                    egui::Key::ArrowLeft => self.move_caret(prev_boundary),
-                    egui::Key::ArrowRight => self.move_caret(next_boundary),
-                    egui::Key::Home => self.move_caret(line_start),
-                    egui::Key::End => self.move_caret(line_end),
-                    egui::Key::Enter => self.text_insert("\n"),
-                    egui::Key::Escape => self.finish_typing(),
+                CanvasText::Typed(s) => self.text_insert(&typed(&s)),
+                CanvasText::Paste(s) => self.text_insert(&pasted(&s)),
+                CanvasText::Press(key, modifiers) => match key {
+                    Key::Z if modifiers.cmd => self.text_session_history(modifiers.shift),
+                    Key::Y if modifiers.cmd => self.text_session_history(true),
+                    Key::Backspace => self.text_erase(false),
+                    Key::Delete => self.text_erase(true),
+                    Key::Left => self.move_caret(prev_boundary),
+                    Key::Right => self.move_caret(next_boundary),
+                    Key::Up => self.move_caret(line_up),
+                    Key::Down => self.move_caret(line_down),
+                    Key::Home => self.move_caret(line_start),
+                    Key::End => self.move_caret(line_end),
+                    Key::Enter => self.text_insert("\n"),
+                    Key::Escape => self.finish_typing(),
                     _ => {}
                 },
                 _ => {}
@@ -554,11 +634,11 @@ impl StencilApp {
 
     /// The canvas part of the Text tool: clicks place, re-enter or end text, and the text box
     /// and caret are painted. Returns true while the Text tool owns the pointer.
-    pub fn text_canvas(
+    pub(crate) fn text_canvas(
         &mut self,
         ui: &egui::Ui,
-        response: &egui::Response,
-        painter: &egui::Painter,
+        gesture: &crate::framework::CanvasInput,
+        painter: &craft_ui::primitives::ContentPainterCx<'_>,
     ) -> bool {
         if self.text_session.is_some() && self.active_tool != ActiveTool::Text {
             self.end_text_session();
@@ -567,12 +647,14 @@ impl StencilApp {
             return false;
         }
         let view = self.view;
-        if response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        if gesture.hover.is_some() {
+            craft_ui::runtime::cursor::request(
+                ui.ctx(),
+                craft_behavior::CursorIcon::Text.into(),
+                craft_behavior::CursorPriority::Tool,
+            );
         }
-        if response.clicked()
-            && let Some(pos) = response.interact_pointer_pos()
-        {
+        if let Some(pos) = gesture.click {
             let p = view.screen_to_world(pos.to_vec2());
             let inside = self
                 .text_session
@@ -603,7 +685,11 @@ impl StencilApp {
         true
     }
 
-    fn paint_text_session(&self, ui: &egui::Ui, painter: &egui::Painter) {
+    fn paint_text_session(
+        &self,
+        ui: &egui::Ui,
+        painter: &craft_ui::primitives::ContentPainterCx<'_>,
+    ) {
         let Some(session) = &self.text_session else {
             return;
         };
@@ -646,7 +732,14 @@ impl StencilApp {
         };
         if let Some((base, top)) = caret {
             let (a, b) = (view.world_to_screen(base), view.world_to_screen(top));
-            painter.line_segment([a, b], egui::Stroke::new(2.0, caret_colour));
+            painter.with_draw(|draw| {
+                use craft_ui::primitives::DataWidth;
+                draw.stroke_path(
+                    vec![a, b],
+                    DataWidth::points(2.0),
+                    craft_ui::style::DataColor::from(caret_colour),
+                );
+            });
         }
     }
 
@@ -743,7 +836,7 @@ impl StencilApp {
                     .show(ui);
                 if !recent.is_empty() {
                     let _ = Text::new("Recently used").role(TypeRole::Label).show(ui);
-                    ui.horizontal_wrapped(|ui| {
+                    Row::new().wrap(true).show(ui, |ui, _| {
                         for name in &recent {
                             if button(ui, name, true) {
                                 family = name.clone();
@@ -760,7 +853,7 @@ impl StencilApp {
                 }
                 if styles.len() > 1 {
                     // Silhouette's B and I: the family's bold or italic face, when it has one.
-                    ui.horizontal(|ui| {
+                    Row::new().show(ui, |ui, _| {
                         let (bold, italic) = style_traits(&font_style);
                         let to_bold = styled_face(&styles, !bold, italic);
                         if button(ui, if bold { "B ✓" } else { "B" }, to_bold.is_some())
@@ -903,11 +996,7 @@ impl StencilApp {
             self.apply_text_style(edit);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if pick_font
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("Fonts", &["ttf", "otf", "ttc"])
-                .pick_file()
-        {
+        if pick_font && let Some(path) = self.picker.open(&[("Fonts", &["ttf", "otf", "ttc"])]) {
             let before = self.text_family.clone();
             self.load_font_file(&path.to_string_lossy());
             if self.text_family != before {
@@ -918,6 +1007,81 @@ impl StencilApp {
                 });
             }
         }
+    }
+
+    /// Current active font family and style (from selected/active text if any, else defaults).
+    fn active_text_family_and_style(&self) -> (String, String) {
+        if let Some(spec) = self
+            .text_style_targets()
+            .first()
+            .and_then(|id| self.text_spec_of(*id))
+        {
+            (spec.font.family, spec.font.style)
+        } else {
+            let font = self.text_font();
+            (font.family, font.style)
+        }
+    }
+
+    /// `(is_bold, is_italic)` and whether toggling `(bold, italic)` is available in the menu.
+    pub fn text_bold_italic_menu_state(&self) -> ((bool, bool), (bool, bool)) {
+        let (family, style) = self.active_text_family_and_style();
+        let (bold, italic) = style_traits(&style);
+        let has_target = !self.text_style_targets().is_empty();
+        if let Some(entry) = self.text_fonts.iter().find(|f| f.family == family) {
+            let can_bold = styled_face(&entry.styles, !bold, italic).is_some();
+            let can_italic = styled_face(&entry.styles, bold, !italic).is_some();
+            ((bold, italic), (can_bold, can_italic))
+        } else {
+            ((bold, italic), (has_target, has_target))
+        }
+    }
+
+    /// Type › Bold / Type › Italic: switch the active text (or default font) to the matching face.
+    pub fn toggle_text_face(&mut self, toggle_bold: bool) {
+        self.ensure_fonts();
+        let (family, style) = self.active_text_family_and_style();
+        let (bold, italic) = style_traits(&style);
+        let (want_bold, want_italic) = if toggle_bold {
+            (!bold, italic)
+        } else {
+            (bold, !italic)
+        };
+        let styles: Vec<String> = self
+            .text_fonts
+            .iter()
+            .find(|f| f.family == family)
+            .map(|f| f.styles.clone())
+            .unwrap_or_default();
+        let Some(face) = styled_face(&styles, want_bold, want_italic) else {
+            self.status = if toggle_bold {
+                format!("{family} has no bold face")
+            } else {
+                format!("{family} has no italic face")
+            };
+            return;
+        };
+        self.text_family = family;
+        self.text_style.font_style = face;
+        self.apply_text_style(TextEdit {
+            font: Some(self.text_font()),
+            ..TextEdit::default()
+        });
+    }
+
+    /// Type › Recent Fonts: switch the active text (or default font) to a recently used family.
+    pub fn use_recent_font(&mut self, index: usize) {
+        let Some(family) = self.prefs.recent_fonts.get(index).cloned() else {
+            return;
+        };
+        self.ensure_fonts();
+        self.text_family = family.clone();
+        self.text_style.font_style.clear();
+        self.note_recent_font(&family);
+        self.apply_text_style(TextEdit {
+            font: Some(self.text_font()),
+            ..TextEdit::default()
+        });
     }
 
     /// Type › Type on a Path: the selected text follows the other selected shape's outline.
@@ -1374,5 +1538,45 @@ mod bold_italic_tests {
             None,
             "no bold face"
         );
+    }
+
+    #[test]
+    fn menu_bold_italic_and_recent_fonts_update_selected_text_and_defaults() {
+        let single_line = stencilcraft_engine::text::SINGLE_LINE_FAMILY;
+        let mut app = StencilApp::new(None);
+        app.text_fonts = vec![
+            stencilcraft_engine::text::FontFamily {
+                family: "Demo".into(),
+                styles: vec![
+                    "Regular".into(),
+                    "Bold".into(),
+                    "Italic".into(),
+                    "Bold Italic".into(),
+                ],
+                single_line: false,
+            },
+            stencilcraft_engine::text::FontFamily {
+                family: single_line.into(),
+                styles: vec!["Regular".into()],
+                single_line: true,
+            },
+        ];
+        app.text_family = "Demo".into();
+        app.text_style.font_style = "Regular".into();
+        let ((b, i), (can_b, can_i)) = app.text_bold_italic_menu_state();
+        assert!(!b && !i && can_b && can_i);
+
+        app.handle_menu_action(crate::TopMenuAction::ToggleTextBold);
+        assert_eq!(app.text_style.font_style, "Bold");
+        app.handle_menu_action(crate::TopMenuAction::ToggleTextItalic);
+        assert_eq!(app.text_style.font_style, "Bold Italic");
+        app.handle_menu_action(crate::TopMenuAction::ToggleTextBold);
+        assert_eq!(app.text_style.font_style, "Italic");
+
+        app.prefs.recent_fonts = vec![single_line.into(), "Demo".into()];
+        app.handle_menu_action(crate::TopMenuAction::UseRecentFont(0));
+        assert_eq!(app.text_family, single_line);
+        let ((_, _), (can_b, can_i)) = app.text_bold_italic_menu_state();
+        assert!(!can_b && !can_i, "single-line font has only Regular");
     }
 }

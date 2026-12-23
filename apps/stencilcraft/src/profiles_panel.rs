@@ -22,61 +22,63 @@ impl StencilApp {
         let mut edit: Option<(usize, egui::Response)> = None;
         let mut recolor_click: Option<(usize, egui::Response)> = None;
         let mut extract = false;
+        #[cfg(not(target_arch = "wasm32"))]
         let mut import = false;
+        #[cfg(not(target_arch = "wasm32"))]
         let mut export = false;
-        let open_id = egui::Id::unique("stencilcraft-new-profile-open");
-        let mut new_profile_open = ui.data(|data| data.get_temp::<bool>(open_id).unwrap_or(false));
+        use craft_ui::runtime::memory::{SaveKey, run_value, set_run_value};
+        const OPEN: SaveKey = SaveKey::new("stencilcraft.new_profile_open");
+        let was_open: bool = run_value(ui.ctx(), &OPEN);
+        let mut new_profile_open = was_open;
         let mut new_profile_anchor: Option<egui::Response> = None;
         let mut toggle_new_profile = false;
 
         Panel::new("Profiles")
             .footer(|ui, _| {
-                // Right to left, as the former panel footer: Extract sits at the edge.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if IconButton::new(IconId::new("eyedropper"))
-                        .label("Extract profiles")
-                        .size(ControlSize::Sm)
-                        .show(ui)
-                        .response
-                        .on_hover_text("Add a profile for each operation whose settings it lacks")
-                        .clicked()
-                    {
-                        extract = true;
-                    }
-                    let new_profile = IconButton::new(IconId::new("plus"))
-                        .label("New profile")
-                        .size(ControlSize::Sm)
-                        .show(ui)
-                        .response
-                        .on_hover_text("Create a profile from a tool and strategy");
-                    if new_profile.clicked() {
-                        toggle_new_profile = true;
-                    }
-                    new_profile_anchor = Some(new_profile);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        if IconButton::new(IconId::new("folder_open"))
-                            .label("Import profiles")
+                craft_ui::layout_components::Row::new()
+                    .fill_width()
+                    .align(craft_ui::layout::RowAlign::End)
+                    .show(ui, |ui, _| {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            if IconButton::new(IconId::new("export"))
+                                .label("Export profiles")
+                                .size(ControlSize::Sm)
+                                .tooltip("Save the profile library to a JSON file")
+                                .show(ui)
+                                .clicked()
+                            {
+                                export = true;
+                            }
+                            if IconButton::new(IconId::new("import"))
+                                .label("Import profiles")
+                                .size(ControlSize::Sm)
+                                .tooltip("Load profiles from a JSON file")
+                                .show(ui)
+                                .clicked()
+                            {
+                                import = true;
+                            }
+                        }
+                        let new_profile = IconButton::new(IconId::new("plus"))
+                            .label("New profile")
                             .size(ControlSize::Sm)
+                            .tooltip("Create a profile from a tool and strategy")
+                            .show(ui);
+                        if new_profile.clicked() {
+                            toggle_new_profile = true;
+                        }
+                        new_profile_anchor = Some(new_profile.response);
+                        if IconButton::new(IconId::new("eyedropper"))
+                            .label("Extract profiles")
+                            .size(ControlSize::Sm)
+                            .tooltip("Add a profile for each operation whose settings it lacks")
                             .show(ui)
-                            .response
-                            .on_hover_text("Load profiles from a JSON file")
                             .clicked()
                         {
-                            import = true;
+                            extract = true;
                         }
-                        if IconButton::new(IconId::new("open"))
-                            .label("Export profiles")
-                            .size(ControlSize::Sm)
-                            .show(ui)
-                            .response
-                            .on_hover_text("Save the profile library to a JSON file")
-                            .clicked()
-                        {
-                            export = true;
-                        }
-                    }
-                });
+                    });
             })
             .show(ui, |ui, _| {
                 let _ = Section::fixed("Profiles")
@@ -91,70 +93,63 @@ impl StencilApp {
                             );
                             let color = operations::profile_color(profile);
                             let summary = profile_row_summary(profile, &self.prefs.definitions);
-                            ui.horizontal(|ui| {
-                                let linked_label = if count == 0 {
-                                    format!("No operations linked to Profile {name}")
-                                } else {
-                                    format!("{count} linked to Profile {name}")
-                                };
-                                // A mark, not a button: a dimly lit link while some operation
-                                // uses the profile, and nothing (the room is kept) when none does.
-                                ui.scope(|ui| {
+                            craft_ui::layout_components::Row::new()
+                                .id_salt(("profile", index))
+                                .fill_width()
+                                .show(ui, |ui, _| {
+                                    let linked_label = if count == 0 {
+                                        format!("No operations linked to Profile {name}")
+                                    } else {
+                                        format!("{count} linked to Profile {name}")
+                                    };
+                                    // A mark, not a button: a dimly lit link while some operation
+                                    // uses the profile, and nothing (the room is kept) when none does.
+                                    let mut icon = IconSpec::svg(IconId::new("link"));
                                     if count == 0 {
-                                        ui.set_opacity(0.0);
+                                        icon = icon.data_color(egui::Color32::TRANSPARENT.into());
                                     }
-                                    let _ = craft_ui::display::Icon::new(IconSpec::svg(
-                                        IconId::new("link"),
-                                    ))
-                                    .label(linked_label)
-                                    .enabled(false)
+                                    craft_ui::display::Icon::new(icon)
+                                        .label(linked_label)
+                                        .enabled(false)
+                                        .show(ui);
+                                    let swatch = Swatch::new(
+                                        format!("Profile colour {name}"),
+                                        Srgba::from(color),
+                                    )
                                     .show(ui);
+                                    if swatch.clicked {
+                                        recolor_click = Some((index, swatch.response));
+                                    }
+                                    // Visible text is the bare name; the accessible name starts
+                                    // with it and names the control's role after.
+                                    if Button::new(format!("{name} profile"))
+                                        .painted(name.clone())
+                                        .variant(Variant::GHOST)
+                                        .size(ControlSize::Sm)
+                                        .room_for("Engrave")
+                                        .tooltip(format!(
+                                            "Apply the {name} profile to the selected operations"
+                                        ))
+                                        .show(ui)
+                                        .clicked()
+                                    {
+                                        link = Some(index);
+                                    }
+                                    // Only the summary flexes, leaving the settings button at the trailing edge.
+                                    Text::new(summary.clone())
+                                        .sizing(craft_ui::contract::Sizing::FillWidth)
+                                        .shade(Shade::Muted)
+                                        .elide(craft_ui::display::Elide::End)
+                                        .show(ui);
+                                    let cog = IconButton::new(IconId::new("settings"))
+                                        .label(format!("Profile settings {name}"))
+                                        .size(ControlSize::Sm)
+                                        .tooltip("Edit this profile's parameters")
+                                        .show(ui);
+                                    if cog.clicked() {
+                                        edit = Some((index, cog.response));
+                                    }
                                 });
-                                let swatch = Swatch::new(
-                                    format!("Profile colour {name}"),
-                                    Srgba::from(color),
-                                )
-                                .show(ui);
-                                if swatch.clicked {
-                                    recolor_click = Some((index, swatch.response));
-                                }
-                                // Visible text is the bare name; the accessible name starts
-                                // with it and names the control's role after.
-                                if Button::new(format!("{name} profile"))
-                                    .painted(name.clone())
-                                    .variant(Variant::GHOST)
-                                    .size(ControlSize::Sm)
-                                    .room_for("Engrave")
-                                    .show(ui)
-                                    .response
-                                    .on_hover_text(format!(
-                                        "Apply the {name} profile to the selected operations"
-                                    ))
-                                    .clicked()
-                                {
-                                    link = Some(index);
-                                }
-                                // The cog keeps the right edge; the description takes the
-                                // room left and is cut to one line, as in the former panel.
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let cog = IconButton::new(IconId::new("settings"))
-                                            .label(format!("Profile settings {name}"))
-                                            .size(ControlSize::Sm)
-                                            .show(ui)
-                                            .response
-                                            .on_hover_text("Edit this profile's parameters");
-                                        if cog.clicked() {
-                                            edit = Some((index, cog));
-                                        }
-                                        Text::new(summary)
-                                            .shade(Shade::Muted)
-                                            .elide(craft_ui::display::Elide::End)
-                                            .show(ui);
-                                    },
-                                );
-                            });
                         }
                     });
             });
@@ -169,7 +164,9 @@ impl StencilApp {
                 new_profile_open = false;
             }
         }
-        ui.data_mut(|data| data.insert_temp(open_id, new_profile_open));
+        if was_open != new_profile_open {
+            set_run_value(ui.ctx(), &OPEN, new_profile_open);
+        }
 
         if let Some((index, anchor)) = recolor_click {
             self.toggle_profile_colour_popup(index, anchor);
@@ -185,11 +182,14 @@ impl StencilApp {
             self.status = extraction_status(&found);
             self.push_limit_warning();
         }
-        if import {
-            self.import_profiles();
-        }
-        if export {
-            self.export_profiles();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if import {
+                self.import_profiles();
+            }
+            if export {
+                self.export_profiles();
+            }
         }
         if let Some(index) = link {
             self.request_profile_link(index);
@@ -233,14 +233,13 @@ impl StencilApp {
             .show(ui, |ui, _| {
                 Text::new("In use").shade(Shade::Muted).show(ui);
                 for (id, label) in &definitions {
-                    let response = Button::new(format!("{label} profile"))
+                    let button = Button::new(format!("{label} profile"))
                         .painted(label.clone())
                         .variant(Variant::GHOST)
                         .size(ControlSize::Sm)
-                        .show(ui)
-                        .response;
-                    entry_ids.push(response.id);
-                    if response.clicked() {
+                        .show(ui);
+                    entry_ids.push(button.response.id);
+                    if button.clicked() {
                         choice = Some(operations::DefinitionChoice::Existing(*id));
                     }
                 }
@@ -251,26 +250,30 @@ impl StencilApp {
                         .show(ui);
                 }
                 for (process, strategy, label) in &other {
-                    let response = Button::new(format!("{label} profile"))
+                    let button = Button::new(format!("{label} profile"))
                         .painted(label.clone())
                         .variant(Variant::GHOST)
                         .size(ControlSize::Sm)
-                        .show(ui)
-                        .response;
-                    entry_ids.push(response.id);
-                    if response.clicked() {
+                        .show(ui);
+                    entry_ids.push(button.response.id);
+                    if button.clicked() {
                         choice = Some(operations::DefinitionChoice::Pair(*process, *strategy));
                     }
                 }
             });
 
-        if let Some(focused) = ui.memory(|memory| memory.focused())
-            && let Some(index) = entry_ids.iter().position(|id| *id == focused)
-        {
-            let down = ui
-                .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
-            let up =
-                ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+        use craft_ui::runtime::focus::{self, FocusTarget};
+        if let Some(index) = entry_ids.iter().position(|id| focus::has(ui.ctx(), *id)) {
+            let down = crate::framework::take_shortcut(
+                ui.ctx(),
+                craft_keymap::Mods::NONE,
+                craft_keymap::Key::Down,
+            );
+            let up = crate::framework::take_shortcut(
+                ui.ctx(),
+                craft_keymap::Mods::NONE,
+                craft_keymap::Key::Up,
+            );
             if down || up {
                 let len = entry_ids.len();
                 let next = if down {
@@ -279,7 +282,7 @@ impl StencilApp {
                     (index + len - 1) % len
                 };
                 if let Some(id) = entry_ids.get(next) {
-                    ui.memory_mut(|memory| memory.request_focus(*id));
+                    focus::request(ui.ctx(), FocusTarget::Id(*id));
                 }
             }
         }
@@ -287,7 +290,7 @@ impl StencilApp {
         if let Some(choice) = choice {
             self.status = self.create_profile_from_choice(choice);
             *open = false;
-            anchor.request_focus();
+            focus::request(ui.ctx(), FocusTarget::Id(anchor.id));
         }
     }
 
@@ -344,10 +347,18 @@ impl StencilApp {
     /// Apply a profile to the selected operations, asking first when any of
     /// them has a different kind or settings (OP-03).
     fn request_profile_link(&mut self, index: usize) {
+        let ids = self.selected_operation_ids();
+        self.request_profile_link_to(index, &ids);
+    }
+
+    /// Apply profile `index` to exactly `ids`, asking first when any of them has
+    /// a different kind or settings. The operation row's link glyph names its
+    /// own operation, so it never depends on what is selected.
+    pub(crate) fn request_profile_link_to(&mut self, index: usize, ids: &[u64]) {
         let Some(profile) = self.prefs.profiles.get(index) else {
             return;
         };
-        let ids = self.selected_operation_ids();
+        let ids = ids.to_vec();
         let name = profile.name.clone();
         if ids.is_empty() {
             self.status = format!("select an operation to link to Profile {name}");
@@ -359,7 +370,7 @@ impl StencilApp {
             .filter(|op| operations::profile_differs(op, profile))
             .count();
         if differing > 0 {
-            self.pending_profile_link = Some(index);
+            self.pending_profile_link = Some((index, ids));
             self.profile_link_dialog_open = true;
         } else {
             self.apply_profile_to_selection(index, &ids);
@@ -371,18 +382,33 @@ impl StencilApp {
             return;
         };
         for id in ids {
-            self.run_command(Command::Document(DocumentCommand::OperationSetKind {
-                id: *id,
-                kind: profile.kind,
-            }));
-            self.run_command(Command::Document(DocumentCommand::OperationSetSettings {
+            let Some(op) = self.engine.doc.operations.iter().find(|op| op.id == *id) else {
+                continue;
+            };
+            // The engine keeps all geometry when the kind changes and clears any
+            // obsolete strategy override before we apply the new profile settings.
+            let mut commands = Vec::with_capacity(3);
+            if op.kind != profile.kind {
+                commands.push(DocumentCommand::OperationSetKind {
+                    id: *id,
+                    kind: profile.kind,
+                });
+            }
+            commands.push(DocumentCommand::OperationSetSettings {
                 id: *id,
                 settings: profile.settings.clone(),
-            }));
-            self.run_command(Command::Document(DocumentCommand::OperationSetColor {
+                drop_incompatible_members: false,
+            });
+            commands.push(DocumentCommand::OperationSetColor {
                 id: *id,
                 color: Some(profile.color.clone()),
-            }));
+            });
+            for command in commands {
+                if let Err(error) = self.run_command_result(Command::Document(command)) {
+                    self.status = format!("could not link profile {}: {error}", profile.name);
+                    return;
+                }
+            }
             self.detached_ops.remove(id);
         }
         self.status = format!(
@@ -461,20 +487,34 @@ impl StencilApp {
         }
     }
 
-    /// Write the profile library to a JSON file the user picks (OP-03).
+    /// Write the profile library to a JSON file the user picks (OP-03). Only the
+    /// profiles importing can take back are written: a Guide profile or an entry
+    /// the loader could not read would make the whole file fail to import.
     #[cfg(not(target_arch = "wasm32"))]
     fn export_profiles(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name("profiles.json")
-            .save_file()
-        else {
+        let Some(path) = self.picker.save(&[], "profiles.json") else {
             return;
         };
-        let written = serde_json::to_string_pretty(&self.prefs.profiles)
+        let total = self.prefs.profiles.len();
+        let importable = exportable(&self.prefs.profiles);
+        let written = serde_json::to_string_pretty(&importable)
             .ok()
             .and_then(|json| std::fs::write(&path, json).ok());
         self.status = match written {
-            Some(()) => format!("exported profiles to {}", path.display()),
+            Some(()) => {
+                let mut status = format!(
+                    "exported {} profile(s) to {}",
+                    importable.len(),
+                    path.display()
+                );
+                if importable.len() < total {
+                    status.push_str(&format!(
+                        "; {} not importable omitted",
+                        total - importable.len()
+                    ));
+                }
+                status
+            }
             None => "could not export profiles".to_string(),
         };
     }
@@ -492,10 +532,7 @@ impl StencilApp {
     /// Merge profiles from a JSON file, skipping kinds+settings already present.
     #[cfg(not(target_arch = "wasm32"))]
     fn import_profiles(&mut self) {
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Profiles", &["json"])
-            .pick_file()
-        else {
+        let Some(path) = self.picker.open(&[("Profiles", &["json"])]) else {
             return;
         };
         let parsed = std::fs::read_to_string(&path)
@@ -550,6 +587,19 @@ impl StencilApp {
     }
 }
 
+/// The profiles a file can carry and a later import can take back: readable, and
+/// with a real `(process, strategy)` pair. Guide and unknown kinds are left out,
+/// matching [`import_profile_list`]'s skip rule, so export and import agree.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn exportable(
+    profiles: &operations::Lenient<operations::Profile>,
+) -> Vec<&operations::Profile> {
+    profiles
+        .iter()
+        .filter(|profile| operations::pair_for_settings(profile.kind, &profile.settings).is_some())
+        .collect()
+}
+
 /// What importing a profile list did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportOutcome {
@@ -594,7 +644,7 @@ pub fn import_profile_list(
             outcome.over_limit += 1;
             continue;
         }
-        if profile.id == 0 || ids.is_taken(profile.id) {
+        if profile.id == 0 || profile.id > operations::MAX_PROFILE_ID || ids.is_taken(profile.id) {
             let Some(id) = ids.allocate() else {
                 outcome.skipped += 1;
                 continue;
@@ -604,7 +654,9 @@ pub fn import_profile_list(
             ids.take(profile.id);
         }
         profile.definition = match operations::pair_for_kind(profile.kind) {
-            Some((process, strategy)) => {
+            Some((process, kind_strategy)) => {
+                // An explicit strategy (Laser/Raster on an Engrave) wins over the kind's default.
+                let strategy = profile.settings.strategy.unwrap_or(kind_strategy);
                 operations::ensure_definition(definitions, profiles, process, strategy)
             }
             // A Guide profile has no physical definition; it is kept as it was read.
@@ -653,7 +705,7 @@ pub fn extraction_status(found: &operations::Extraction) -> String {
 }
 
 /// The line under a profile's name: its definition and settings. A physical profile whose
-/// definition is missing is flagged for review; a Guide has no definition by design.
+/// definition is missing shows its kind and strategy; a Guide has no definition by design.
 fn profile_row_summary(
     profile: &operations::Profile,
     definitions: &[operations::Definition],
@@ -664,8 +716,11 @@ fn profile_row_summary(
             operations::definition_label(definition),
             profile.summary()
         ),
-        None if operations::pair_for_kind(profile.kind).is_none() => profile.summary(),
-        None => format!("needs review · {}", profile.summary()),
+        None => format!(
+            "{} · {}",
+            operations::profile_pair_label(profile),
+            profile.summary()
+        ),
     }
 }
 
@@ -683,7 +738,7 @@ pub(crate) mod tests {
         let mut app = StencilApp::new(None);
         let mut then = Some(then);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let anchor = ui.label("anchor");
+            let anchor = Text::new("anchor").show(ui);
             app.profile_color_popup = Some((0, anchor.clone()));
             app.color_popup_value = RED;
             app.color_popup_dirty = true;
@@ -740,6 +795,183 @@ pub(crate) mod tests {
             app.create_profile_from_choice(operations::DefinitionChoice::Existing(definition));
         let name = app.prefs.profiles.last().map(|p| p.name.clone()).unwrap();
         assert_eq!(status, format!("created profile {name}"));
+    }
+
+    #[test]
+    fn a_raster_profile_turns_a_cut_operation_holding_an_image_raster() {
+        use stencilcraft_doc::{OperationKind, RasterSettings, Strategy};
+
+        let mut app = StencilApp::new(None);
+        app.place_image(stencilcraft_doc::RasterImage {
+            id: 0,
+            name: "line-and-photo.png".to_string(),
+            x_mm: 0.0,
+            y_mm: 0.0,
+            width_mm: 10.0,
+            height_mm: 10.0,
+            rotation_deg: 0.0,
+            width_px: 120,
+            height_px: 144,
+            png_base64: String::new().into(),
+            original_png_base64: None,
+        });
+        let image = app.engine.doc.images[0].id;
+        app.run_command(Command::ShapeAddRect {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        });
+        let shape = app
+            .engine
+            .doc
+            .shapes()
+            .map(|shape| shape.id)
+            .next()
+            .expect("one shape");
+        // The journey: a Line operation holding the shape, and the image landing in it
+        // (a Geometry drag or "Add selection to the operation").
+        app.run_command_result(Command::Document(DocumentCommand::OperationCreate {
+            name: "cut".to_string(),
+            kind: OperationKind::Cut,
+            settings: stencilcraft_doc::OperationSettings::default(),
+            color: None,
+            icon: None,
+            members: vec![shape],
+        }))
+        .expect("operation.create");
+        let op = app.engine.doc.operations[0].id;
+        app.run_command_result(Command::Document(DocumentCommand::OperationAddMembers {
+            id: op,
+            ids: vec![image],
+        }))
+        .expect("operation.add-members");
+        let mut profile =
+            operations::Profile::new(5, 0, "Laser · Raster", OperationKind::Engrave, "#4fb58a");
+        profile.settings = stencilcraft_doc::OperationSettings {
+            strategy: Some(Strategy::Raster),
+            raster: Some(RasterSettings::default()),
+            ..Default::default()
+        };
+        app.prefs.profiles.push(profile);
+        let index = app.prefs.profiles.len() - 1;
+
+        app.apply_profile_to_selection(index, &[op]);
+
+        let op = &app.engine.doc.operations[0];
+        assert_eq!(
+            op.effective_strategy(),
+            Strategy::Raster,
+            "the profile's Raster strategy is applied; status: {}",
+            app.status
+        );
+        assert_eq!(op.kind, OperationKind::Engrave);
+        assert_eq!(op.members, vec![shape, image], "the members stay");
+        assert!(app.status.contains("linked"), "status: {}", app.status);
+    }
+
+    #[test]
+    fn linking_a_profile_to_a_photo_operation_keeps_its_raster_kind() {
+        use stencilcraft_doc::{OperationKind, RasterSettings, Strategy};
+
+        let mut app = StencilApp::new(None);
+        app.place_image(stencilcraft_doc::RasterImage {
+            id: 0,
+            name: "cat-photo.png".to_string(),
+            x_mm: 0.0,
+            y_mm: 0.0,
+            width_mm: 10.0,
+            height_mm: 10.0,
+            rotation_deg: 0.0,
+            width_px: 120,
+            height_px: 144,
+            png_base64: String::new().into(),
+            original_png_base64: None,
+        });
+        let image = app.engine.doc.images[0].id;
+        // Creating the operation is the person's action: a Raster Engrave over the photo.
+        app.run_command_result(Command::Document(DocumentCommand::OperationCreate {
+            name: "Photo".to_string(),
+            kind: OperationKind::Engrave,
+            settings: stencilcraft_doc::OperationSettings {
+                strategy: Some(Strategy::Raster),
+                raster: Some(RasterSettings::default()),
+                ..Default::default()
+            },
+            color: None,
+            icon: None,
+            members: vec![image],
+        }))
+        .expect("operation.create");
+        let op = app.engine.doc.operations[0].id;
+
+        // A weak Raster profile: the same kind and strategy the photo operation
+        // runs, with settings of its own, so the link only changes numbers.
+        let mut profile =
+            operations::Profile::new(9, 0, "Photo draft", OperationKind::Engrave, "#9aa0a6");
+        profile.settings = stencilcraft_doc::OperationSettings {
+            strategy: Some(Strategy::Raster),
+            raster: Some(RasterSettings {
+                line_interval_mm: 0.3,
+                ..RasterSettings::default()
+            }),
+            ..Default::default()
+        };
+        app.prefs.profiles.push(profile);
+        let index = app.prefs.profiles.len() - 1;
+        app.apply_profile_to_selection(index, &[op]);
+
+        let op = &app.engine.doc.operations[0];
+        assert_eq!(op.members, vec![image]);
+        assert_eq!(op.effective_strategy(), Strategy::Raster);
+        assert_eq!(
+            op.settings.raster.as_ref().map(|r| r.line_interval_mm),
+            Some(0.3)
+        );
+        assert!(app.status.contains("linked"), "status: {}", app.status);
+    }
+
+    #[test]
+    fn linking_a_cut_profile_replaces_raster_without_losing_geometry() {
+        use stencilcraft_doc::{OperationKind, OperationSettings, Strategy};
+
+        let mut app = StencilApp::new(None);
+        app.run_command_result(Command::ShapeAddRect {
+            x: 0.0,
+            y: 0.0,
+            width: 5.0,
+            height: 5.0,
+        })
+        .unwrap();
+        let shape = app.engine.doc.shapes[0].id;
+        app.run_command_result(Command::Document(DocumentCommand::OperationCreate {
+            name: "Raster shape".into(),
+            kind: OperationKind::Engrave,
+            settings: OperationSettings {
+                strategy: Some(Strategy::Raster),
+                raster: Some(Default::default()),
+                ..Default::default()
+            },
+            color: None,
+            icon: None,
+            members: vec![shape],
+        }))
+        .unwrap();
+        let id = app.engine.doc.operations[0].id;
+        let index = app.prefs.profiles.len();
+        app.prefs.profiles.push(operations::Profile::new(
+            9,
+            0,
+            "Outline",
+            OperationKind::Cut,
+            "#9aa0a6",
+        ));
+        app.apply_profile_to_selection(index, &[id]);
+        let op = &app.engine.doc.operations[0];
+        assert_eq!(op.members, vec![shape]);
+        assert_eq!(op.kind, OperationKind::Cut);
+        assert!(op.settings.strategy.is_none() && op.settings.raster.is_none());
+        assert!(!operations::profile_differs(op, &app.prefs.profiles[index]));
     }
 
     #[test]
@@ -823,12 +1055,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_guide_profile_is_not_flagged_for_review() {
+    fn a_profile_without_a_definition_is_not_flagged_for_review() {
         let guide = imported("Guide", stencilcraft_doc::OperationKind::Guide, 10.0);
         let summary = profile_row_summary(&guide, &[]);
         assert!(!summary.contains("needs review"), "{summary}");
         let cut = imported("Cut", stencilcraft_doc::OperationKind::Cut, 10.0);
-        assert!(profile_row_summary(&cut, &[]).starts_with("needs review"));
+        let cut = profile_row_summary(&cut, &[]);
+        assert!(!cut.contains("needs review"), "{cut}");
+        assert!(cut.starts_with(&operations::profile_pair_label(&imported(
+            "Cut",
+            stencilcraft_doc::OperationKind::Cut,
+            10.0
+        ))));
     }
 
     #[test]
@@ -909,6 +1147,31 @@ pub(crate) mod tests {
             operations::DEFAULT_PROFILE_LIMIT,
         );
         assert!(operations::next_profile_id(&profiles).is_some());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn export_omits_guide_profiles_and_unreadable_entries() {
+        let mut cut = imported("Cut", stencilcraft_doc::OperationKind::Cut, 10.0);
+        cut.id = 1;
+        let guide = imported("Guide", stencilcraft_doc::OperationKind::Guide, 10.0);
+        let mut list = serde_json::to_value(vec![cut, guide]).unwrap();
+        list.as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "id": "not a number" }));
+        let loaded: operations::Lenient<operations::Profile> =
+            serde_json::from_value(list).unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.unreadable_len(), 1);
+
+        let exportable = exportable(&loaded);
+        assert_eq!(exportable.len(), 1, "only the importable Cut profile");
+        assert_eq!(exportable[0].name, "Cut");
+        let json = serde_json::to_string(&exportable).unwrap();
+        let back: Vec<operations::Profile> = serde_json::from_str(&json)
+            .expect("what we export is a plain profile list import can read");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].name, "Cut");
     }
 
     #[test]

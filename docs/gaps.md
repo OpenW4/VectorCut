@@ -50,7 +50,12 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
    registered sheet — the marks make it possible to align two sheets by hand, but the
    artwork is not re-joined for the machine. A separate `print-cut` command outputs
    artwork with three printable registration/alignment marks, but it does not send sensor
-   commands or calibrate a cutter. Tilings are capped at 4096 sheets.
+   commands or calibrate a cutter. Tilings are capped at 4096 sheets. Tiling defaults to
+   the page (the desktop status line, the CLI and `tile.run`/`tile.preview` warn with the
+   number of affected shapes when geometry extends past the page edge), and all three also
+   support tiling the visible artwork's bounds instead (`--tile-bounds artwork` /
+   `bounds: "artwork"` / Tile Area › Artwork), with configurable sheet size, overlap and
+   marks in the desktop export dialog.
 4. **G-code**: feed, cut and engrave power, repeated passes with an optional power
    ramp, and the `M4`/`M3` laser-mode switch are settable (`--feed`, `--power`,
    `--engrave-power`, `--passes`, `--ramp`, `--laser-mode`, and the same knobs on
@@ -61,7 +66,22 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
    policy 2A, operations whose tool has no G-code driver (Score on a creaser, Draw on a
    pen, Punch, PrintThenCut) are skipped with one warning each and never burned as laser
    passes. Perforate is skipped with a warning rather than cutting a continuous outline.
-   Fill, KissCut and DieCut still trace contours; passes above 10 are clamped with a warning. Profiles are GUI-only (no
+   Engrave runs the Fill strategy by default (sweep scan lines at the operation's
+   angle and line interval) and can switch to Raster per operation (image luminance
+   sampled at the raster line interval, with grayscale/threshold/dither modes); Raster
+   operations hold image members and refuse shapes, and removing an image drops it from
+   its operations in the same undo step. A strategy switch keeps the inactive block, so
+   switching back restores its parameters. Fill accepts line interval 0.01–10 mm, angle
+   −360–360°, overscan 0–50 mm, flatten tolerance 0.001–1 mm, serpentine and cross hatch;
+   Raster accepts line interval 0.02–5 mm, threshold 0–255, 0–100 % power bounds, 0° or
+   90° scan angle and Bayer or error-diffusion dithering. Both refuse non-finite input and
+   cap work before allocating (flattening edges, source pixels, and 200,000 scan lines per
+   operation), reporting the operation name in the error. An open path or a fill that
+   sweeps no line falls back to tracing the contour rather than emitting nothing. In the
+   G-code preview a feed move with `S0` is an overscan run, not a cut path, so preview
+   path counts match the burning scan lines. KissCut and DieCut still emit
+   today's contour until their strategies exist; passes above 10 are clamped with a
+   warning. Profiles are GUI-only (no
    control-channel or MCP method), a gap against AGENTS rule 14. Missing: a material/machine preset table (the right
    numbers for a diode on 3 mm ply are the operator's, not a guess), separate
    first/last-pass settings, Z-based knife/plotter mode with per-pass depth, lead-in
@@ -110,10 +130,11 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
    undo and delete them, and traces them from the Trace panel (see item 24).
 12. **PDF/EPS/AI import and PDF/PNG/JPEG export**: vector paths from PDF, EPS/PS and
    `.ai` come in through VectorCraft's readers; fills, text, images and symbol instances
-   are dropped and every path becomes a cut shape. PDF export writes strokes only (no
-   placed images); PNG/JPEG export renders at a chosen dpi.
+   are dropped and every path becomes a cut shape. PDF export writes cut/engrave paths and
+   embeds placed raster images; PNG/JPEG export renders at a chosen dpi and preserves DPI
+   metadata on export and reimport.
 13. **Packaging**: window icon wired from embedded PNG asset (`APP_ICON_PNG`); Linux packaging tarball and Flatpak scripts (`packaging/linux/package.sh`, `flatpak-bundle.sh`) with `.desktop` and metainfo established.
-14. **Craft-libs and desktop UI**: `craft-ui`, `craft-theme`, `craft-window`, `craft-settings`, and `craft-atomic` are wired across the desktop application at the `storytold/craft-libs` design-system revision `053c0043`, with `craft-draw` supplying the Bezier/pen path editing. The app uses shared chrome (`TitleBar`, `MenuBar`, `OptionsBar`, `ToolRail`, `StatusBar`, `DockArea`) and installs the suite default theme, the same base VectorCraft relies on. Layout and visual parity with VectorCraft remain incomplete.
+14. **Craft-libs and desktop UI**: `craft-ui`, `craft-theme`, `craft-window`, `craft-settings`, and `craft-atomic` are wired across the desktop application at the `storytold/craft-libs` revision `875531c2`, with `craft-draw` supplying the Bezier/pen path editing. The app uses shared chrome (`TitleBar`, `MenuBar`, `OptionsBar`, `ToolRail`, `StatusBar`, `DockArea`) and installs the suite default theme, the same base VectorCraft relies on. Layout and visual parity with VectorCraft remain incomplete.
 15. **Typing and dialog behaviour on the new head**: `TextField` buffers typing until Enter, focus loss or commit, and a plain field passes Escape through instead of clearing. The text-dialog test encodes this; any UI that assumed per-keystroke updates should commit explicitly.
 16. **Visual parity with VectorCraft**: both apps share the craft-libs `suite_default` theme and chrome.
     - Top bar: StencilCraft has a Home button; the workspace switcher was removed (one layout only; Window › Reset Panels to Default restores it).
@@ -170,9 +191,12 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
     Curve, Arc, Freehand, Smooth Freehand, Knife and Eraser — with Shift/Alt modifiers,
     polygon/star/corner options, and point editing with click-to-add, a right-click point
     menu, drag-an-end-to-join, break/join/close, corner/smooth, flat/curve, simplify and a
-    node count (Points panel). Still to check or build against Silhouette: on-canvas
-    rounded-corner handles (needs parametric rounded rectangles), clipboard and Paste in
-    Front, Select by Color, Detach Lines, Silhouette's separate rotation knob above the
+    node count (Points panel). Desktop Copy, Cut and Paste use Craft Objects. Paste in
+    Front keeps the original position. Cross-app text, tables and clipped groups need a
+    sender-provided fallback. Images in groups paste independently. Rich text editing,
+    multiple paints and blend modes do not transfer. Still to check or build against
+    Silhouette: on-canvas rounded-corner handles (needs parametric rounded rectangles),
+    Select by Color, Detach Lines, Silhouette's separate rotation knob above the
     selection (the desktop rotates from the band outside a corner), a preference
     for what a tool does after use, and warp.
 24. **Trace**: the desktop Trace panel follows SS 5.0.556 (2026-11-23,
@@ -188,12 +212,11 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
     at SS's 300 dpi, while `ImportOptions` (`crates/import`, CLI/MCP) still defaults to
     96 dpi.
 25. **Print & Cut, beyond item 3**: File › Print opens the Print & Cut sheet (marks,
-    fills and line colours, at 100 %) or a PDF of the page in the system viewer, and View ›
-    Show Print Border draws a quarter-inch printable area. Panels › Print & Cut sets the
-    marks' length, thickness and inset, bleed, and warns about shapes over the marks.
-    Missing: printing placed images on the sheet, other mark styles, gradients, reading the
-    marks with the cutter's sensor, and calibration. Scan-to-cut
-    (PixScan) is low priority.
+    fills, line colours and placed raster images, at 100 %) or a PDF of the page in the
+    system viewer, and View › Show Print Border draws a quarter-inch printable area.
+    Panels › Print & Cut sets the marks' length, thickness and inset, bleed, and warns
+    about shapes over the marks. Missing: other mark styles, gradients, reading the marks
+    with the cutter's sensor, and calibration. Scan-to-cut (PixScan) is low priority.
 26. **Formats**: DXF, PDF and EPS/AI vector import (File › Import), PDF/PNG/JPEG export
     (File › Export) and placed raster images are available with the fidelity limits in
     items 5, 11 and 12. The `.studio`/`.studio3` reader imports a limited, lossy subset;
@@ -249,9 +272,10 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
     panel sets the page, mat, orientation and grid. Make Guides turns a
     shape into its bounds' edge lines, not a guide of its own outline (guides are
     straight lines only).
-37. **Select menu**: Select Inverse, Select Same (fill, stroke, layer, operation), Next
-    Object Above/Below, Select by Color and saved selections (Save/Edit Selection) exist.
-    Select Same stroke weight is missing.
+37. **Select menu**: Select Inverse, Select Same (fill, stroke, fill & stroke, stroke
+    weight, layer, operation, text attributes), Select Object (same layers, stray points,
+    open paths, text objects), Next Object Above/Below, Select by Color and saved
+    selections (Save/Edit Selection) exist.
 38. **Rhinestone, lattice and other generators**: the Effects panel runs rhinestone,
     sketch, stipple, emboss patterns, warp, puzzle, pop-up card, weed lines, lattice and
     stencil bridges, with a live preview; Free Distort and Lattice Distort bend shapes by
@@ -301,9 +325,9 @@ clean-room posture for studying Silhouette Studio and Cricut Design Space.
     window draws again (the headless session could run them off the UI thread).
 
 51. **G-code preview**: the desktop's G-code Preview panel shows a static per-operation
-    legend plus the emitted polylines in each operation's colour, refreshed after edits
-    with a short debounce. The CLI's `run --preview` is text only: it prints a
-    per-operation summary of one `.gcode` export and exits. Missing (Phase 4): travel and
+    legend plus the emitted polylines (or the burned bitmap for a Raster operation) in each
+    operation's colour, refreshed after edits with a short debounce. Generation and parsing
+    run off the UI thread behind a cancelable progress line. Missing (Phase 4): travel and
     order animation, pass stepping, tabs/overcut/focus overlays, a time estimate and
     machine extents.
 

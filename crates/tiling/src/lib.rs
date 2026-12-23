@@ -121,10 +121,21 @@ fn axis_tiles(span: f64, sheet: f64, advance: f64) -> usize {
     (extra as usize).saturating_add(1)
 }
 
-/// Do the two rectangles share interior area? A shape partly covering a tile
-/// must appear on that tile too, so the test is strict overlap of open boxes.
+/// Do the two rectangles share area, or does a degenerate zero-width/zero-height line lie on
+/// the tile boundary? A 2D shape requires strict interior overlap so it does not bleed onto an
+/// adjacent tile, while horizontal/vertical lines along a sheet edge are still kept.
 fn rects_touch(a: kurbo::Rect, b: kurbo::Rect) -> bool {
-    a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1
+    let x_touch = if a.width() == 0.0 {
+        a.x0 >= b.x0 && a.x0 <= b.x1
+    } else {
+        a.x0 < b.x1 && b.x0 < a.x1
+    };
+    let y_touch = if a.height() == 0.0 {
+        a.y0 >= b.y0 && a.y0 <= b.y1
+    } else {
+        a.y0 < b.y1 && b.y0 < a.y1
+    };
+    x_touch && y_touch
 }
 
 /// Apply an affine transform to a path element-wise: the element grammar stays
@@ -143,8 +154,51 @@ fn transform_path(path: &kurbo::BezPath, affine: kurbo::Affine) -> kurbo::BezPat
     out
 }
 
-/// A tiling request: sheet size, shared overlap and whether each sheet should carry
-/// registration marks.
+/// Which rectangle a tiling covers: the document page (`Page`, default) or the union bounding
+/// box of all visible output shapes (`Artwork`), so geometry extending past the page is still
+/// cut without resizing the document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TileScope {
+    #[default]
+    Page,
+    Artwork,
+}
+
+impl TileScope {
+    /// Parse a CLI / automation string (`"page"` or `"artwork"`).
+    pub fn parse(value: &str) -> Result<Self, TilingError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "page" => Ok(Self::Page),
+            "artwork" => Ok(Self::Artwork),
+            other => Err(TilingError::Model(format!(
+                "tiling: unknown bounds '{other}' (expected 'page' or 'artwork')"
+            ))),
+        }
+    }
+}
+
+/// Union bounding box of all visible output shapes in `doc`, in millimetres.
+pub fn artwork_bounds(doc: &Document) -> Option<Rect> {
+    let mut union: Option<Rect> = None;
+    for op in doc.operations.iter().filter(|op| op.is_output()) {
+        for id in &op.members {
+            let Some(shape) = doc.get_shape(*id).filter(|shape| !shape.hidden) else {
+                continue;
+            };
+            let Some(b) = bounds_of_shape(&shape.cut_path()) else {
+                continue;
+            };
+            union = Some(match union {
+                Some(acc) => acc.union(b),
+                None => b,
+            });
+        }
+    }
+    union
+}
+
+/// A tiling request: sheet size, shared overlap, whether each sheet should carry
+/// registration marks, and whether tiling covers the page or the artwork's bounds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SheetOptions {
     pub sheet_w: f64,
@@ -153,6 +207,8 @@ pub struct SheetOptions {
     /// Stamp the three corner brackets and the neighbour-edge guide ticks on every
     /// sheet (`marks`).
     pub marks: bool,
+    /// Area to tile: the page (`Page`, default) or the visible output artwork's bounds (`Artwork`).
+    pub scope: TileScope,
 }
 
 /// Tile a whole document: one output document per physical sheet. Each output
@@ -173,6 +229,7 @@ pub fn tile_document(
             sheet_h,
             overlap_mm,
             marks: false,
+            scope: TileScope::Page,
         },
     )
 }
@@ -191,13 +248,30 @@ pub fn tile_document_with(
     let sheet_w = options.sheet_w;
     let sheet_h = options.sheet_h;
     let overlap_mm = options.overlap_mm;
-    let tiles = layout(
-        doc.board.width_mm,
-        doc.board.height_mm,
-        sheet_w,
-        sheet_h,
-        overlap_mm,
-    )?;
+    let (origin_x, origin_y, span_w, span_h) = match options.scope {
+        TileScope::Page => (0.0, 0.0, doc.board.width_mm, doc.board.height_mm),
+        TileScope::Artwork => {
+            let bounds = artwork_bounds(doc).ok_or_else(|| {
+                TilingError::Model(
+                    "tiling: nothing to tile, document has no visible output geometry".to_string(),
+                )
+            })?;
+            (bounds.x0, bounds.y0, bounds.width(), bounds.height())
+        }
+    };
+    let tiles: Vec<Tile> = layout(span_w, span_h, sheet_w, sheet_h, overlap_mm)?
+        .into_iter()
+        .map(|tile| Tile {
+            col: tile.col,
+            row: tile.row,
+            rect: Rect::new(
+                tile.rect.x0 + origin_x,
+                tile.rect.y0 + origin_y,
+                tile.rect.x1 + origin_x,
+                tile.rect.y1 + origin_y,
+            ),
+        })
+        .collect();
     let mut out = Vec::with_capacity(tiles.len());
     for tile in tiles {
         let mut piece = Document {
@@ -287,6 +361,48 @@ pub fn tile_document_with(
         out.push(piece);
     }
     Ok(out)
+}
+
+/// How many visible output shapes have cut geometry past the board. Tiling covers
+/// the board, not the artwork, so those parts are on no sheet: callers report the
+/// count instead of presenting the clipped sheets as the whole job.
+pub fn shapes_past_board(doc: &Document) -> usize {
+    let board = Rect::new(0.0, 0.0, doc.board.width_mm, doc.board.height_mm);
+    let mut past = std::collections::BTreeSet::new();
+    for op in doc.operations.iter().filter(|op| op.is_output()) {
+        for id in &op.members {
+            let Some(shape) = doc.get_shape(*id).filter(|shape| !shape.hidden) else {
+                continue;
+            };
+            let Some(b) = bounds_of_shape(&shape.cut_path()) else {
+                continue;
+            };
+            let inside = b.x0 >= board.x0 - PAST_BOARD_TOLERANCE_MM
+                && b.y0 >= board.y0 - PAST_BOARD_TOLERANCE_MM
+                && b.x1 <= board.x1 + PAST_BOARD_TOLERANCE_MM
+                && b.y1 <= board.y1 + PAST_BOARD_TOLERANCE_MM;
+            if !inside {
+                past.insert(*id);
+            }
+        }
+    }
+    past.len()
+}
+
+/// Geometry this close to the board edge still counts as on the board, so a shape
+/// drawn exactly to the edge raises no warning over float noise.
+const PAST_BOARD_TOLERANCE_MM: f64 = 1e-6;
+
+/// The warning for a tiling of `doc` that leaves geometry out, or `None` when every
+/// shape is on the board. English; the desktop app words its own translated copy.
+pub fn past_board_warning(doc: &Document) -> Option<String> {
+    let count = shapes_past_board(doc);
+    (count > 0).then(|| {
+        format!(
+            "{count} shape(s) extend past the {} × {} mm page; tiling covers only the page, so the parts outside it are on no sheet (move them onto the page or enlarge it)",
+            doc.board.width_mm, doc.board.height_mm
+        )
+    })
 }
 
 /// Convenience: shape count of each exported sheet, in the same order
@@ -663,6 +779,7 @@ mod tests {
             sheet_h: 300.0,
             overlap_mm: 10.0,
             marks: true,
+            scope: TileScope::Page,
         };
         let pieces = tile_document_with(&doc, &options).unwrap();
         assert_eq!(pieces.len(), 3);
@@ -742,5 +859,114 @@ mod tests {
             "shape touches the sheet's bottom edge: {b:?}"
         );
         assert!(b.x1 <= 210.0 + 1e-6 && b.y1 <= 110.0 + 1e-6, "{b:?}");
+    }
+
+    #[test]
+    fn shapes_past_the_board_are_reported_and_edge_aligned_ones_are_not() {
+        // The diagonal of `cross_doc` stays on the board; a board-filling line reaches
+        // exactly to its edges.
+        let mut doc = cross_doc(210.0, 297.0);
+        let mut edge = kurbo::BezPath::new();
+        edge.move_to(Point::new(0.0, 0.0));
+        edge.line_to(Point::new(210.0, 297.0));
+        let edge_id = doc.push_shape(0, edge).unwrap().id;
+        doc.operations[0].members.push(edge_id);
+        assert_eq!(shapes_past_board(&doc), 0);
+        assert!(past_board_warning(&doc).is_none());
+
+        // A line running off the right edge is clipped by tiling, so it must be reported.
+        let mut wide = kurbo::BezPath::new();
+        wide.move_to(Point::new(30.0, 36.0));
+        wide.line_to(Point::new(380.0, 36.0));
+        let wide_id = doc.push_shape(0, wide).unwrap().id;
+        doc.operations[0].members.push(wide_id);
+        assert_eq!(shapes_past_board(&doc), 1);
+        assert!(past_board_warning(&doc).is_some());
+
+        // Hidden shapes are not exported, so they are not reported either.
+        let hidden = doc.shapes.iter_mut().find(|s| s.id == wide_id).unwrap();
+        hidden.hidden = true;
+        assert_eq!(shapes_past_board(&doc), 0);
+    }
+
+    #[test]
+    fn edge_aligned_line_is_kept_on_its_sheet() {
+        let mut doc = Document::default();
+        doc.board.width_mm = 100.0;
+        doc.board.height_mm = 100.0;
+        let mut top_edge = kurbo::BezPath::new();
+        top_edge.move_to((10.0, 0.0));
+        top_edge.line_to((90.0, 0.0));
+        let id = doc.push_shape(0, top_edge).unwrap().id;
+        doc.operations = vec![stencilcraft_doc::Operation {
+            id: 1,
+            name: "cut".into(),
+            kind: stencilcraft_doc::OperationKind::Cut,
+            settings: Default::default(),
+            color: None,
+            visible: true,
+            locked: false,
+            members: vec![id],
+            icon: None,
+        }];
+        let pieces = tile_document(&doc, 100.0, 100.0, 0.0).unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(
+            pieces[0].shape_count(),
+            1,
+            "zero-height line along sheet edge must not be dropped"
+        );
+    }
+
+    #[test]
+    fn artwork_scope_tiles_geometry_extending_past_the_page() {
+        let mut doc = Document::default();
+        doc.board.width_mm = 100.0;
+        doc.board.height_mm = 100.0;
+        // Rectangle placed from (-50, 20) to (350, 120): spans 400×100 mm, well past the page.
+        let mut rect = kurbo::BezPath::new();
+        rect.move_to((-50.0, 20.0));
+        rect.line_to((350.0, 20.0));
+        rect.line_to((350.0, 120.0));
+        rect.line_to((-50.0, 120.0));
+        rect.close_path();
+        let id = doc.push_shape(0, rect).unwrap().id;
+        doc.operations = vec![stencilcraft_doc::Operation {
+            id: 1,
+            name: "cut".into(),
+            kind: stencilcraft_doc::OperationKind::Cut,
+            settings: Default::default(),
+            color: None,
+            visible: true,
+            locked: false,
+            members: vec![id],
+            icon: None,
+        }];
+        assert_eq!(shapes_past_board(&doc), 1);
+
+        let pieces = tile_document_with(
+            &doc,
+            &SheetOptions {
+                sheet_w: 250.0,
+                sheet_h: 200.0,
+                overlap_mm: 10.0,
+                marks: true,
+                scope: TileScope::Artwork,
+            },
+        )
+        .unwrap();
+        // 400 mm span on 250 mm sheets with 10 mm overlap -> 2 sheets (250 mm + 160 mm wide).
+        assert_eq!(pieces.len(), 2);
+        assert!((pieces[0].board.width_mm - 250.0).abs() < 1e-6);
+        assert!((pieces[1].board.width_mm - 160.0).abs() < 1e-6);
+        for piece in &pieces {
+            assert!(piece.shape_count() > 0);
+            for shape in piece.shapes() {
+                let b = shape.bounds().unwrap();
+                assert!(b.x0 >= -1e-6 && b.y0 >= -1e-6);
+                assert!(b.x1 <= piece.board.width_mm + 1e-6);
+                assert!(b.y1 <= piece.board.height_mm + 1e-6);
+            }
+        }
     }
 }
